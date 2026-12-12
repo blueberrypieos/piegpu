@@ -1,0 +1,133 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: retain V3D clocks across bounded backing collection
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-27
+
+Drain idle jobs and retire MMU access without gating the native clock.
+Restore the page table, interrupts and counters before serving more work.
+A failed collection leaves backing held and balances the clock reference.
+The existing suspend and teardown paths keep their clock operations.
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -10,6 +10,7 @@
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Join timeout recovery before MMU retirement and require idle native queues (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Track MMU collection without releasing the active clock (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -228,6 +229,7 @@
+ 
+ 
+ 	bool powered;
++	bool collecting;
+ 	struct mutex power_lock;
+ };
+ 
+@@ -645,6 +647,8 @@
+ int v3d_power_suspend(struct device *dev);
+ int v3d_power_resume(struct device *dev);
+ int v3d_power_quiesce(struct v3d_dev *v3d);
++int v3d_collect_pause(struct v3d_dev *v3d);
++int v3d_collect_resume(struct v3d_dev *v3d);
+ void v3d_sched_drain(struct v3d_dev *v3d);
+ 
+ static __always_inline int v3d_pm_runtime_get(struct v3d_dev *v3d)
+--- a/drivers/gpu/drm/v3d/v3d_power.c
++++ b/drivers/gpu/drm/v3d/v3d_power.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Retain clocks across bounded MMU collection windows (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ 
+@@ -44,7 +45,7 @@
+     return gpud_v3d_sms_wait(v3d, V3D_SMS_POWER_OFF_STATE);
+ }
+ 
+-static int gpud_v3d_quiesce(struct v3d_dev *v3d, bool suspend_sms)
++static int gpud_v3d_quiesce(struct v3d_dev *v3d, bool suspend_sms, bool keep_clock)
+ {
+     if (!READ_ONCE(v3d->powered)) return gpud_gpu_retirement_error();
+     lkpi_darwin_io_begin();
+@@ -66,9 +67,11 @@
+         int ret = v3d_suspend_sms(v3d);
+         if (ret) lkpi_darwin_io_fail(ret);
+     }
+-    gpud_phase("gpu.clock.disable.begin", 0, 0);
+-    clk_disable_unprepare(v3d->clk);
+-    gpud_phase("gpu.clock.disable.end", 0, lkpi_darwin_io_status());
++    if (!keep_clock) {
++        gpud_phase("gpu.clock.disable.begin", 0, 0);
++        clk_disable_unprepare(v3d->clk);
++        gpud_phase("gpu.clock.disable.end", 0, lkpi_darwin_io_status());
++    }
+     int ret = lkpi_darwin_io_end();
+     if (ret) gpud_gpu_retirement_fail(ret);
+     return ret ?: gpud_gpu_retirement_error();
+@@ -77,12 +80,56 @@
+ int v3d_power_suspend(struct device *dev)
+ {
+     struct drm_device *drm = dev_get_drvdata(dev);
+-    return gpud_v3d_quiesce(to_v3d_dev(drm), true);
++    return gpud_v3d_quiesce(to_v3d_dev(drm), true, false);
+ }
+ 
+ int v3d_power_quiesce(struct v3d_dev *v3d)
+ {
+-    return gpud_v3d_quiesce(v3d, false);
++    return gpud_v3d_quiesce(v3d, false, false);
++}
++
++int v3d_collect_pause(struct v3d_dev *v3d)
++{
++    mutex_lock(&v3d->power_lock);
++    bool ready = v3d->powered && !v3d->collecting;
++    if (ready) v3d->collecting = true;
++    mutex_unlock(&v3d->power_lock);
++    if (!ready) return -EIO;
++    return gpud_v3d_quiesce(v3d, false, true);
++}
++
++int v3d_collect_resume(struct v3d_dev *v3d)
++{
++    mutex_lock(&v3d->power_lock);
++    bool collecting = v3d->collecting;
++    v3d->collecting = false;
++    mutex_unlock(&v3d->power_lock);
++    if (!collecting) return -EIO;
++    int ret = gpud_gpu_retirement_error() ?: lkpi_darwin_io_status();
++    gpud_phase("gpu.collect.restore.begin", v3d->ver, ret);
++    if (!ret) {
++        gpud_gpu_mmu_active();
++        ret = v3d_mmu_set_page_table(v3d);
++    }
++    if (!ret) {
++        mutex_lock(&v3d->power_lock);
++        WRITE_ONCE(v3d->powered, true);
++        mutex_unlock(&v3d->power_lock);
++        v3d_irq_enable(v3d);
++        v3d_perfmon_resume(v3d);
++        ret = lkpi_darwin_io_status();
++    }
++    if (ret) {
++        lkpi_darwin_io_fail(ret);
++        mutex_lock(&v3d->power_lock);
++        WRITE_ONCE(v3d->powered, false);
++        mutex_unlock(&v3d->power_lock);
++        if (lkpi_darwin_io_active()) v3d_irq_disable(v3d);
++        clk_disable_unprepare(v3d->clk);
++        gpud_gpu_retirement_fail(ret);
++    }
++    gpud_phase("gpu.collect.restore.end", v3d->ver, ret);
++    return ret;
+ }
+ 
+ int v3d_power_resume(struct device *dev)

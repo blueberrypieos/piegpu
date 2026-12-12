@@ -1,0 +1,40 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Read managed GPU clocks and fixed supplies without platform register access
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-08
+
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -3,6 +3,7 @@
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Preserve runtime power management and propagate reset errors (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-08: Read managed clock and fixed supply metadata before GPU access (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ #include <linux/reset.h>
+@@ -213,6 +214,21 @@
+ 	INIT_LIST_HEAD(&pfdev->as_lru_list);
+ 	spin_lock_init(&pfdev->as_lock);
+ 	spin_lock_init(&pfdev->cycle_counter.lock);
++	pfdev->clock = devm_clk_get(pfdev->dev, NULL);
++	if (IS_ERR(pfdev->clock)) return PTR_ERR(pfdev->clock);
++	pfdev->bus_clock = devm_clk_get_optional(pfdev->dev, "bus");
++	if (IS_ERR(pfdev->bus_clock)) return PTR_ERR(pfdev->bus_clock);
++	dev_info(pfdev->dev, "managed GPU clock rate=%lu\n", clk_get_rate(pfdev->clock));
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
++		struct regulator *supply = devm_regulator_get(pfdev->dev, "mali");
++		if (IS_ERR(supply)) return PTR_ERR(supply);
++		int voltage = regulator_get_voltage(supply);
++		if (voltage < 0) return voltage;
++		struct device *domain = dev_pm_domain_attach_by_id(pfdev->dev, 0);
++		if (IS_ERR_OR_NULL(domain)) return domain ? PTR_ERR(domain) : -ENODEV;
++		dev_pm_domain_detach(domain, false);
++		dev_info(pfdev->dev, "fixed GPU supply=%d uV\n", voltage);
++	}
+ 	pfdev->iomem = devm_platform_ioremap_resource(pfdev->pdev, 0);
+ 	if (IS_ERR(pfdev->iomem)) return PTR_ERR(pfdev->iomem);
+ 	err = panfrost_gpu_init(pfdev);

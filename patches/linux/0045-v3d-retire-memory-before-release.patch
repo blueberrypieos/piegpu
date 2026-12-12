@@ -1,0 +1,331 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: retain GPU backing until verified MMU and power retirement
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Balance V3D clocks after probe failure and unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Enforce the powered hardware DMA reach after MMU initialization (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -469,7 +470,6 @@
+ runtime_pm_put:
+ 	if (!IS_ENABLED(CONFIG_PM)) {
+ 		v3d_power_quiesce(v3d);
+-		clk_disable_unprepare(v3d->clk);
+ 	}
+ 	pm_runtime_put_sync_suspend(dev);
+ gem_destroy:
+@@ -518,9 +518,7 @@
+ 
+ 	pm_runtime_suspend(dev);
+ 
+-
+ 	v3d_power_quiesce(v3d);
+-	clk_disable_unprepare(v3d->clk);
+ 
+ 	v3d_gem_destroy(drm);
+ 
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-26: Count imported CPU mappings per job (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Serialize verified MMU updates (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Retain the DMA reach (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -634,6 +635,7 @@
+ /* v3d_mmu.c */
+ int v3d_mmu_flush_all(struct v3d_dev *v3d);
+ int v3d_mmu_set_page_table(struct v3d_dev *v3d);
++void v3d_mmu_disable(struct v3d_dev *v3d);
+ void v3d_mmu_insert_ptes(struct v3d_bo *bo);
+ void v3d_mmu_remove_ptes(struct v3d_bo *bo);
+ 
+@@ -671,6 +673,7 @@
+ void v3d_perfmon_stop_locked(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
+ 			     bool capture);
+ void v3d_perfmon_resume(struct v3d_dev *v3d);
++void v3d_perfmon_pause(struct v3d_dev *v3d);
+ struct v3d_perfmon *v3d_perfmon_find(struct v3d_file_priv *v3d_priv, int id);
+ void v3d_perfmon_open_file(struct v3d_file_priv *v3d_priv);
+ void v3d_perfmon_close_file(struct v3d_file_priv *v3d_priv);
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Initialize MMU validation locking and report validation counts (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Serialize verified GPU cache drains (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -19,6 +20,7 @@
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
++#include "gpud_trace.h"
+ #include "v3d_trace.h"
+ 
+ static void
+@@ -210,34 +212,44 @@
+ 	int core = 0;
+ 
+ 	trace_v3d_cache_clean_begin(dev);
++	gpud_phase("gpu.cache.lock.begin", 0, 0);
+ 	mutex_lock(&v3d->cache_clean_lock);
++	gpud_phase("gpu.cache.lock.end", 0, 0);
+ 
+ 	/* GFXH-1897: Ensure pending flushes complete before writing L2TCACTL */
+ 	if (v3d->ver < V3D_GEN_71) {
++		gpud_phase("gpu.cache.pending.wait.begin", 0, 0);
+ 		if (wait_for(!(V3D_CORE_READ(core, V3D_CTL_L2TCACTL) &
+ 			       V3D_L2TCACTL_L2TFLS), 100)) {
+ 			dev_err(dev->dev, "GPU cache drain control=%#x mask=%#x expected=0\n", V3D_CORE_READ(core, V3D_CTL_L2TCACTL), V3D_L2TCACTL_L2TFLS);
+ 			panic("GPU cache drain timeout; backing remains owned");
+ 		}
++		gpud_phase("gpu.cache.pending.wait.end", 0, 0);
+ 	}
+ 
++	gpud_phase("gpu.cache.tmu.write", 0, 0);
+ 	V3D_CORE_WRITE(core, V3D_CTL_L2TCACTL, V3D_L2TCACTL_TMUWCF);
++	gpud_phase("gpu.cache.tmu.wait.begin", 0, 0);
+ 	if (wait_for(!(V3D_CORE_READ(core, V3D_CTL_L2TCACTL) &
+ 		       V3D_L2TCACTL_TMUWCF), 100)) {
+ 		dev_err(dev->dev, "GPU cache drain control=%#x mask=%#x expected=0\n", V3D_CORE_READ(core, V3D_CTL_L2TCACTL), V3D_L2TCACTL_TMUWCF);
+ 		panic("GPU cache drain timeout; backing remains owned");
+ 	}
+ 
++	gpud_phase("gpu.cache.tmu.wait.end", 0, 0);
++	gpud_phase("gpu.cache.l2.write", 0, 0);
+ 	V3D_CORE_WRITE(core, V3D_CTL_L2TCACTL,
+ 		       V3D_L2TCACTL_L2TFLS |
+ 		       V3D_SET_FIELD(V3D_L2TCACTL_FLM_CLEAN, V3D_L2TCACTL_FLM));
+ 
++	gpud_phase("gpu.cache.l2.wait.begin", 0, 0);
+ 	if (wait_for(!(V3D_CORE_READ(core, V3D_CTL_L2TCACTL) &
+ 		       V3D_L2TCACTL_L2TFLS), 100)) {
+ 		dev_err(dev->dev, "GPU cache drain control=%#x mask=%#x expected=0\n", V3D_CORE_READ(core, V3D_CTL_L2TCACTL), V3D_L2TCACTL_L2TFLS);
+ 		panic("GPU cache drain timeout; backing remains owned");
+ 	}
+ 
++	gpud_phase("gpu.cache.l2.wait.end", 0, 0);
+ 	mutex_unlock(&v3d->cache_clean_lock);
+ 
+ 	trace_v3d_cache_clean_end(dev);
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Flush the MMU only while V3D is powered (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Verify DMA ownership, serialize PTE updates and require completed flushes (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Verify DMA reach and exact encoded PTE address round-trips (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -26,6 +27,7 @@
+ #include <linux/mm.h>
+ #include <linux/dma-buf.h>
+ #include "gpud_gpu_memory.h"
++#include "gpud_trace.h"
+ #include "gpud_gpu_address.h"
+ 
+ /* Note: All PTEs for the 64KB bigpage or 1MB superpage must be filled
+@@ -189,6 +191,38 @@
+     return 0;
+ }
+ 
++void v3d_mmu_disable(struct v3d_dev *v3d)
++{
++    mutex_lock(&v3d->mmu_lock);
++    gpud_phase("gpu.mmu.flush.begin", 0, 0);
++    int result = v3d_mmu_flush_all_locked(v3d);
++    gpud_phase("gpu.mmu.flush.end", 0, result);
++    if (result) panic("GPU MMU retirement flush result=%d expected=0; backing retained", result);
++    gpud_phase("gpu.mmu.disable.begin", 0, 0);
++    V3D_WRITE(V3D_MMUC_CONTROL, 0);
++    V3D_WRITE(V3D_MMU_CTL, 0);
++    mb();
++    u32 control = V3D_READ(V3D_MMU_CTL);
++    u32 cache = V3D_READ(V3D_MMUC_CONTROL);
++    if ((control & V3D_MMU_CTL_ENABLE) || (cache & V3D_MMUC_CONTROL_ENABLE)) {
++        dev_err(v3d->drm.dev, "GPU MMU disable control=%#x enable=%#x cache=%#x enable=%#x expected masked values=0,0\n",
++                control, V3D_MMU_CTL_ENABLE, cache, V3D_MMUC_CONTROL_ENABLE);
++        panic("GPU MMU disable failed; backing retained");
++    }
++    V3D_WRITE(V3D_MMU_ILLEGAL_ADDR, 0);
++    V3D_WRITE(V3D_MMU_PT_PA_BASE, 0);
++    mb();
++    u32 scratch = V3D_READ(V3D_MMU_ILLEGAL_ADDR);
++    u32 table = V3D_READ(V3D_MMU_PT_PA_BASE);
++    if (scratch || table) {
++        dev_err(v3d->drm.dev, "GPU MMU retirement scratch=%#x table=%#x expected=0,0\n", scratch, table);
++        panic("GPU MMU root retirement failed; backing retained");
++    }
++    gpud_gpu_mmu_disabled();
++    gpud_phase("gpu.mmu.disable.end", table, scratch);
++    mutex_unlock(&v3d->mmu_lock);
++}
++
+ void gpud_v3d_mmu_check_job(struct v3d_dev *v3d)
+ {
+     mutex_lock(&v3d->mmu_lock);
+@@ -233,6 +267,7 @@
+                 v3d->pt_paddr, v3d->mmu_scratch_paddr, v3d->dma_mask);
+         panic("GPU MMU storage reach validation failed");
+     }
++    gpud_gpu_mmu_active();
+     mb();
+ 	V3D_WRITE(V3D_MMU_PT_PA_BASE, v3d->pt_paddr >> V3D_MMU_PAGE_SHIFT);
+ 	V3D_WRITE(V3D_MMU_CTL,
+--- a/drivers/gpu/drm/v3d/v3d_perfmon.c
++++ b/drivers/gpu/drm/v3d/v3d_perfmon.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2021 Raspberry Pi
+  */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+@@ -285,7 +286,7 @@
+ 
+ 	v3d_perfmon_stop_locked(v3d, v3d->perfmon_state.active, true);
+ 
+-	if (!pm_runtime_get_if_active(v3d->drm.dev))
++	if (!READ_ONCE(v3d->powered) || !pm_runtime_get_if_active(v3d->drm.dev))
+ 		return;
+ 
+ 	v3d_perfmon_hw_start(v3d, perfmon);
+@@ -304,7 +305,7 @@
+ 	if (!perfmon || perfmon != v3d->perfmon_state.active)
+ 		return;
+ 
+-	if (!pm_runtime_get_if_active(v3d->drm.dev))
++	if (!READ_ONCE(v3d->powered) || !pm_runtime_get_if_active(v3d->drm.dev))
+ 		return;
+ 
+ 	v3d_perfmon_hw_capture(v3d, perfmon);
+@@ -322,7 +323,7 @@
+ 	v3d->perfmon_state.active = NULL;
+ 
+ 
+-	if (pm_runtime_get_if_active(v3d->drm.dev)) {
++	if (READ_ONCE(v3d->powered) && pm_runtime_get_if_active(v3d->drm.dev)) {
+ 		v3d_perfmon_hw_stop(v3d, perfmon, capture);
+ 		v3d_pm_runtime_put(v3d);
+ 	}
+@@ -341,6 +342,13 @@
+ 	v3d_perfmon_stop_locked(v3d, perfmon, capture);
+ }
+ 
++void v3d_perfmon_pause(struct v3d_dev *v3d)
++{
++    guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
++    if (v3d->perfmon_state.active)
++        v3d_perfmon_hw_stop(v3d, v3d->perfmon_state.active, true);
++}
++
+ void
+ v3d_perfmon_resume(struct v3d_dev *v3d)
+ {
+--- a/drivers/gpu/drm/v3d/v3d_power.c
++++ b/drivers/gpu/drm/v3d/v3d_power.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2026 Raspberry Pi */
+ /* Modified 2026-11-28: Track whether V3D is powered without runtime PM (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ 
+@@ -8,6 +9,7 @@
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
++#include "gpud_trace.h"
+ 
+ static int
+ v3d_resume_sms(struct v3d_dev *v3d)
+@@ -51,6 +53,7 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(drm);
+ 	int ret;
+ 
++	v3d_perfmon_pause(v3d);
+ 	mutex_lock(&v3d->power_lock);
+ 	WRITE_ONCE(v3d->powered, false);
+ 	mutex_unlock(&v3d->power_lock);
+@@ -60,11 +63,10 @@
+ 	/* Always clean V3D caches on shutdown. */
+ 	v3d_clean_caches(v3d);
+ 
++	v3d_mmu_disable(v3d);
+ 	ret = v3d_suspend_sms(v3d);
+ 	if (ret) {
+-		v3d_irq_enable(v3d);
+-		WRITE_ONCE(v3d->powered, true);
+-		return ret;
++		panic("GPU suspend result=%d expected=0; backing retained", ret);
+ 	}
+ 
+ 	clk_disable_unprepare(v3d->clk);
+@@ -72,15 +74,24 @@
+ 	return 0;
+ }
+ 
+-
+ void v3d_power_quiesce(struct v3d_dev *v3d)
+ {
+-	mutex_lock(&v3d->power_lock);
+-	WRITE_ONCE(v3d->powered, false);
+-	mutex_unlock(&v3d->power_lock);
+-
+-	v3d_irq_disable(v3d);
+-	v3d_clean_caches(v3d);
++    if (!READ_ONCE(v3d->powered))
++        return;
++    gpud_phase("gpu.perfmon.pause.begin", 0, 0);
++    v3d_perfmon_pause(v3d);
++    gpud_phase("gpu.perfmon.pause.end", 0, 0);
++    mutex_lock(&v3d->power_lock);
++    WRITE_ONCE(v3d->powered, false);
++    mutex_unlock(&v3d->power_lock);
++    gpud_phase("gpu.irq.disable.begin", 0, 0);
++    v3d_irq_disable(v3d);
++    gpud_phase("gpu.irq.disable.end", 0, 0);
++    v3d_clean_caches(v3d);
++    v3d_mmu_disable(v3d);
++    gpud_phase("gpu.clock.disable.begin", 0, 0);
++    clk_disable_unprepare(v3d->clk);
++    gpud_phase("gpu.clock.disable.end", 0, 0);
+ }
+ 
+ int v3d_power_resume(struct device *dev)
+@@ -89,7 +100,9 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(drm);
+ 	int ret;
+ 
++	gpud_phase("gpu.clock.enable.begin", 0, 0);
+ 	ret = clk_prepare_enable(v3d->clk);
++	gpud_phase("gpu.clock.enable.end", 0, ret);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -105,6 +118,7 @@
+ 	WRITE_ONCE(v3d->powered, true);
+ 	mutex_unlock(&v3d->power_lock);
+ 	v3d_irq_enable(v3d);
++	v3d_perfmon_resume(v3d);
+ 
+ 	return 0;
+ }

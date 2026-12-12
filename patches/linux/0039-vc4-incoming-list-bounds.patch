@@ -1,0 +1,71 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: bound incoming list discovery by SRAM and retain unrecognized tails
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -16,6 +16,7 @@
+ /* Modified 2026-11-26: Enable channel interrupts only while EOF retirement is armed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Fail display-list allocation without reclaiming unretired lists (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Acknowledge channel flags and count short-frame interrupts (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Bound incoming list discovery by SRAM and reserve unrecognized tails (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -36,6 +37,7 @@
+ #include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include "gpud.h"
++#include "gpud_incoming.h"
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/platform_device.h>
+@@ -1651,6 +1653,12 @@
+ 	return 0;
+ }
+ 
++static unsigned int gpud_hvs_incoming_read(void *context, unsigned int index)
++{
++    struct vc4_hvs *hvs = context;
++    return readl(hvs->dlist + index);
++}
++
+ static int gpud_hvs_reserve_incoming(struct vc4_hvs *hvs)
+ {
+     struct { unsigned int start, end; } ranges[2 * HVS_NUM_CHANNELS];
+@@ -1673,25 +1681,12 @@
+             unsigned int head = gen6 ? heads[which] & SCALER6_DISPX_DL_LACT_MASK : heads[which];
+             if (head >= min(total, allocator_end))
+                 continue;
+-            unsigned int words = 0;
+-            bool ended = false;
+-            while (words < 256 && words < total - head) {
+-                u32 value = readl(hvs->dlist + head + words);
+-                if (value & SCALER_CTL0_END) {
+-                    words++;
+-                    ended = true;
+-                    break;
+-                }
+-                unsigned int step = VC4_GET_FIELD(value, SCALER_CTL0_SIZE);
+-                if (!step || step > 256 - words || step > total - head - words)
+-                    break;
+-                words += step;
+-            }
+-            if (!ended) {
+-                drm_err(&hvs->vc4->base, "incoming list channel=%u head=%u words=%u expected END within 256 words\n",
+-                        channel, head, words);
+-                return -EINVAL;
+-            }
++            struct gpud_incoming_span span = gpud_incoming_span(gpud_hvs_incoming_read,
++                    hvs, head, min(total, allocator_end));
++            unsigned int words = span.words;
++            if (!span.ended)
++                drm_warn(&hvs->vc4->base, "incoming list channel=%u head=%u walked=%u control=%#x END=0 expected=1; reserving remaining SRAM words=%u limit=%u until unbind\n",
++                        channel, head, span.walked, span.control, words, min(total, allocator_end));
+             unsigned int start = max_t(unsigned int, HVS_BOOTLOADER_DLIST_END, head);
+             unsigned int end = min(head + words, allocator_end);
+             if (start < end) {

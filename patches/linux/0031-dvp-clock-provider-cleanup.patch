@@ -1,0 +1,25 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: unregister the DVP clock provider before releasing its data
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/clk/bcm/clk-bcm2711-dvp.c
++++ b/drivers/clk/bcm/clk-bcm2711-dvp.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // Copyright 2020 Cerno
++/* Modified 2026-11-26: Unregister the clock provider before releasing its clocks (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
+@@ -98,6 +99,7 @@
+ 	struct clk_dvp *dvp = platform_get_drvdata(pdev);
+ 	struct clk_hw_onecell_data *data = dvp->data;
+ 
++	of_clk_del_provider(pdev->dev.of_node);
+ 	clk_hw_unregister_gate(data->hws[1]);
+ 	clk_hw_unregister_gate(data->hws[0]);
+ }

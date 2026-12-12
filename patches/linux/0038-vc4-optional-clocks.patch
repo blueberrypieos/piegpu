@@ -1,0 +1,75 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: request HDMI audio and CEC clocks only with those features enabled
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -9,6 +9,7 @@
+ /* Modified 2026-11-28: Cancel the scrambling work when the HDMI encoder is unbound (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Retry the EDID read while the hot-plug line stays high (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Omit firmware configuration advice in the process driver (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Request the audio and CEC clocks only when those features are enabled (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -3040,8 +3041,12 @@
+ 		drm_err(drm, "Failed to get HDMI state machine clock\n");
+ 		return PTR_ERR(vc4_hdmi->hsm_clock);
+ 	}
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	vc4_hdmi->audio_clock = vc4_hdmi->hsm_clock;
++#endif
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ 	vc4_hdmi->cec_clock = vc4_hdmi->hsm_clock;
++#endif
+ 
+ 	return 0;
+ }
+@@ -3114,17 +3119,21 @@
+ 		return PTR_ERR(vc4_hdmi->pixel_bvb_clock);
+ 	}
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	vc4_hdmi->audio_clock = devm_clk_get(dev, "audio");
+ 	if (IS_ERR(vc4_hdmi->audio_clock)) {
+ 		drm_err(drm, "Failed to get audio clock\n");
+ 		return PTR_ERR(vc4_hdmi->audio_clock);
+ 	}
++#endif
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ 	vc4_hdmi->cec_clock = devm_clk_get(dev, "cec");
+ 	if (IS_ERR(vc4_hdmi->cec_clock)) {
+ 		drm_err(drm, "Failed to get CEC clock\n");
+ 		return PTR_ERR(vc4_hdmi->cec_clock);
+ 	}
++#endif
+ 
+ 	vc4_hdmi->reset = devm_reset_control_get(dev, NULL);
+ 	if (IS_ERR(vc4_hdmi->reset)) {
+@@ -3171,7 +3180,9 @@
+ {
+ 	struct vc4_hdmi *vc4_hdmi = dev_get_drvdata(dev);
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	clk_disable_unprepare(vc4_hdmi->audio_clock);
++#endif
+ 	/* we no longer require a minimum clock rate */
+ 	clk_set_min_rate(vc4_hdmi->hsm_clock, 0);
+ 	clk_disable_unprepare(vc4_hdmi->hsm_clock);
+@@ -3206,9 +3217,11 @@
+ 		goto err_disable_clk;
+ 	}
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	ret = clk_prepare_enable(vc4_hdmi->audio_clock);
+ 	if (ret)
+ 		goto err_disable_clk;
++#endif
+ 
+ 	if (vc4_hdmi->variant->reset)
+ 		vc4_hdmi->variant->reset(vc4_hdmi);

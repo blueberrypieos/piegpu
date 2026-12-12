@@ -1,0 +1,107 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Keep process-facing native operations inside the driver
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- /dev/null
++++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (c) 2026 The Blueberry Pie OS Authors */
++#include <linux/io.h>
++#include <linux/pm_runtime.h>
++#include "gpud_gpu_lifecycle.h"
++#include "gpud_gpu_memory.h"
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <lkpi/pie_panfrost.h>
++#include <lkpi/panfrost.h>
++#include <lkpi/pie_prime.h>
++#include "panfrost_gem.h"
++#include "panfrost_device.h"
++#include "panfrost_gpu.h"
++#include "panfrost_mmu.h"
++#include "panfrost_regs.h"
++#include "panfrost_job.h"
++#include "panfrost_devfreq.h"
++#include "panfrost_perfcnt.h"
++#include "panfrost_dump.h"
++int pie_panfrost_startup(struct drm_device *device)
++{
++    struct panfrost_device *native=device->dev_private;
++    u32 mask=readl(native->iomem+MMU_INT_MASK);
++    panfrost_mmu_reset(native);
++    dev_info(native->dev,"MMU startup mask_before=%#x mask_after=%#x",mask,readl(native->iomem+MMU_INT_MASK));
++    return 0;
++}
++void pie_panfrost_cancel(struct drm_file *file)
++{
++    struct panfrost_file_priv *native=file->driver_priv;
++    atomic_set(&native->gpud_cancelled,1);
++}
++void panfrost_devfreq_record_busy(struct panfrost_devfreq *d) { (void)d; }
++void panfrost_devfreq_record_idle(struct panfrost_devfreq *d) { (void)d; }
++void panfrost_perfcnt_sample_done(struct panfrost_device *d) { (void)d; }
++void panfrost_perfcnt_clean_cache_done(struct panfrost_device *d) { (void)d; }
++void panfrost_core_dump(struct panfrost_job *job) { (void)job; }
++
++int pie_panfrost_error(struct drm_device *device)
++{ return device?READ_ONCE(((struct panfrost_device *)device->dev_private)->gpud_error):0; }
++void pie_panfrost_fail(struct drm_device *device,int error)
++{
++    if (!error) return;
++    if (device) WRITE_ONCE(((struct panfrost_device *)device->dev_private)->gpud_error,error);
++    gpud_gpu_state_set(GPUD_GPU_FAILED,error); gpud_gpu_retirement_fail(error);
++}
++int pie_panfrost_wake(struct drm_device *device)
++{
++    int error=pie_panfrost_error(device);
++    if (error) return error;
++    struct panfrost_device *native=device->dev_private;
++    error=pm_runtime_resume_and_get(native->dev);
++    if (!error) pm_runtime_put_autosuspend(native->dev);
++    return error;
++}
++int pie_panfrost_collect(struct drm_device *device,int force)
++{
++    int error=pie_panfrost_error(device);
++    if (error) return error;
++    struct panfrost_device *native=device->dev_private;
++    error=force?pm_runtime_suspend(native->dev):lkpi_pm_runtime_poll(native->dev);
++    if (error==-EBUSY) return 0;
++    if (error) { pie_panfrost_fail(device,error); return error; }
++    if (pm_runtime_status_suspended(native->dev)) gpud_gpu_retire_buffers();
++    return gpud_gpu_retirement_error();
++}
++
++int pie_panfrost_file_setup(struct drm_file *file,struct gpud_gpu_budget *budget)
++{
++    struct panfrost_file_priv *native=file->driver_priv;
++    native->mmu=panfrost_mmu_ctx_create(native->pfdev,budget);
++    if (IS_ERR(native->mmu)) { int error=PTR_ERR(native->mmu); native->mmu=NULL; return error; }
++    return 0;
++}
++int pie_panfrost_session_error(struct drm_file *file)
++{
++    struct panfrost_file_priv *native=file->driver_priv;
++    return native->mmu?READ_ONCE(native->mmu->gpud_error):-EIO;
++}
++void *pie_panfrost_table_alloc(void *cookie,size_t size,gfp_t flags)
++{
++    struct panfrost_mmu *mmu=cookie;
++    return lkpi_panfrost_pool_alloc(mmu->gpud_tables,size,flags);
++}
++void pie_panfrost_table_free(void *cookie,void *pages,size_t size)
++{
++    struct panfrost_mmu *mmu=cookie;
++    lkpi_panfrost_pool_free(mmu->gpud_tables,pages,size);
++}
++
++extern struct drm_gem_object *pie_panfrost_gem_import_sg_table(struct drm_device *,struct dma_buf_attachment *,struct sg_table *,u32);
++static struct drm_gem_object *pie_panfrost_prime_import(struct drm_device *device,struct dma_buf *buffer,u32 flags)
++{ return drm_gem_prime_import_dev_with_import(device,buffer,device->dev,flags,pie_panfrost_gem_import_sg_table); }
++int pie_panfrost_import(struct drm_device *device,struct drm_file *file,struct dma_buf *buffer,u32 flags,u32 *handle)
++{ return drm_gem_prime_dmabuf_to_handle_with_import(device,file,buffer,flags,pie_panfrost_prime_import,handle); }

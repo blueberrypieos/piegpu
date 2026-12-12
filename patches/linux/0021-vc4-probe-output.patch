@@ -1,0 +1,44 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: omit firmware configuration advice from the mode probe
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -8,6 +8,7 @@
+ /* Modified 2026-11-25: Compile HDMI audio and CEC code only when those features are enabled (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Cancel the scrambling work when the HDMI encoder is unbound (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Retry the EDID read while the hot-plug line stays high (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Omit firmware configuration advice in the process driver (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -513,24 +514,7 @@
+ 
+ static int vc4_hdmi_connector_get_modes(struct drm_connector *connector)
+ {
+-	struct vc4_dev *vc4 = to_vc4_dev(connector->dev);
+-	int ret = 0;
+-
+-	ret = drm_edid_connector_add_modes(connector);
+-
+-	if (!vc4->hvs->vc5_hdmi_enable_hdmi_20) {
+-		struct drm_device *drm = connector->dev;
+-		const struct drm_display_mode *mode;
+-
+-		list_for_each_entry(mode, &connector->probed_modes, head) {
+-			if (vc4_hdmi_mode_needs_scrambling(mode, 8, HDMI_COLORSPACE_RGB)) {
+-				drm_warn_once(drm, "The core clock cannot reach frequencies high enough to support 4k @ 60Hz.");
+-				drm_warn_once(drm, "Please change your config.txt file to add hdmi_enable_4kp60.");
+-			}
+-		}
+-	}
+-
+-	return ret;
++	return drm_edid_connector_add_modes(connector);
+ }
+ 
+ static int vc4_hdmi_connector_atomic_check(struct drm_connector *connector,

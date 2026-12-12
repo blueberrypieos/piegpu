@@ -1,0 +1,129 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: cancel pending flip events without claiming hardware retirement
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_crtc.c
++++ b/drivers/gpu/drm/vc4/vc4_crtc.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2015 Broadcom
+  */
+ /* Modified 2026-12-08: Diagnose inherited shutdown and skip unrouted pixel valves (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Cancel abandoned flips (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 CRTC module
+@@ -42,6 +43,7 @@
+ #include <drm/drm_blend.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_file.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+@@ -589,14 +591,19 @@
+ 		return 0;
+ 
+ 	encoder_sel = VC4_GET_FIELD(CRTC_READ(PV_CONTROL), PV_CONTROL_CLK_SELECT);
+-	if (WARN_ON(encoder_sel != 0))
+-		return 0;
++	if (encoder_sel != 0) {
++		drm_err(drm, "inherited CRTC=%u encoder_select=%u expected=0\n", crtc->base.id, encoder_sel);
++		return -EINVAL;
++	}
+ 
+ 	pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
+ 	encoder_type = pv_data->encoder_types[encoder_sel];
+ 	encoder = vc4_find_encoder_by_type(drm, encoder_type);
+-	if (WARN_ON(!encoder))
+-		return 0;
++	if (!encoder) {
++		drm_err(drm, "inherited CRTC=%u encoder_type=%u encoder=%p expected non-NULL\n",
++			crtc->base.id, encoder_type, encoder);
++		return -ENODEV;
++	}
+ 
+ 	vc4_hdmi = encoder_to_vc4_hdmi(encoder);
+ 	ret = pm_runtime_resume_and_get(&vc4_hdmi->pdev->dev);
+@@ -841,6 +848,32 @@
+ 	drm_dev_exit(idx);
+ }
+ 
++bool vc4_crtc_cancel_page_flip(struct drm_crtc *crtc)
++{
++	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
++	struct drm_device *dev = crtc->dev;
++	struct drm_pending_vblank_event *event;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->event_lock, flags);
++	event = vc4_crtc->event;
++	vc4_crtc->event = NULL;
++	if (event) {
++		if (event->base.completion) {
++			event->base.completion_release(event->base.completion);
++			event->base.completion = NULL;
++		}
++		drm_crtc_vblank_put(crtc);
++	}
++	spin_unlock_irqrestore(&dev->event_lock, flags);
++	if (!event)
++		return false;
++
++	drm_event_cancel_free(dev, &event->base);
++	drm_info(dev, "canceled pending flip event CRTC=%u without signaling retirement\n", crtc->base.id);
++	return true;
++}
++
+ static void vc4_crtc_handle_page_flip(struct vc4_crtc *vc4_crtc)
+ {
+ 	struct drm_crtc *crtc = &vc4_crtc->base;
+@@ -1548,6 +1581,8 @@
+ 	struct vc4_crtc *vc4_crtc = dev_get_drvdata(dev);
+ 
+ 	CRTC_WRITE(PV_INTEN, 0);
++	synchronize_irq(platform_get_irq(pdev, 0));
++	vc4_crtc_cancel_page_flip(&vc4_crtc->base);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ }
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -8,6 +8,7 @@
+ /* Modified 2026-11-26: Reserve incoming live display lists (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Cancel abandoned flip events (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -1019,6 +1020,7 @@
+ 			    struct drm_crtc_state *state);
+ void vc4_crtc_reset(struct drm_crtc *crtc);
+ void vc4_crtc_handle_vblank(struct vc4_crtc *crtc);
++bool vc4_crtc_cancel_page_flip(struct drm_crtc *crtc);
+ void vc4_crtc_send_vblank(struct drm_crtc *crtc);
+ int vc4_crtc_late_register(struct drm_crtc *crtc);
+ void vc4_crtc_get_margins(struct drm_crtc_state *state,
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -11,6 +11,7 @@
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release the handle allocators at unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Defer hardware setup until inherited pipelines stop (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Release abandoned flip events (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1198,6 +1199,8 @@
+ 	unsigned long flags;
+ 
+ 	if (crtc->state->event) {
++		if (vc4_crtc_cancel_page_flip(crtc))
++			drm_err(dev, "replacing unretired flip CRTC=%u pending=1 expected=0\n", crtc->base.id);
+ 		crtc->state->event->pipe = drm_crtc_index(crtc);
+ 
+ 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);

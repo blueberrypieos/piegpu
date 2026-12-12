@@ -1,0 +1,76 @@
+SPDX-License-Identifier: BSD-2-Clause AND MIT
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: retain probe order for the DRM client's fallback mode
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -7,6 +7,7 @@
+  * Copyright (c) 2007 Dave Airlie <airlied@linux.ie>
+  */
+ /* Modified 2026-11-28: Use the whole retained console canvas when no output spans both maximum dimensions (MIT). */
++/* Modified 2026-11-26: Keep probe order for the DRM client's fallback mode (MIT). */
+ 
+ 
+ #include "gpud.h"
+@@ -167,10 +168,9 @@
+ }
+ 
+ static const struct drm_display_mode *
+-drm_connector_first_mode(struct drm_connector *connector)
++drm_connector_first_mode(struct drm_connector *connector, int width, int height)
+ {
+-	return list_first_entry_or_null(&connector->modes,
+-					struct drm_display_mode, head);
++	return gpud_connector_fallback_mode(connector, width, height);
+ }
+ 
+ static const struct drm_display_mode *
+@@ -487,7 +487,7 @@
+ 		if (!modes[i]) {
+ 			mode_type = "first";
+ 			mode_replace(dev, &modes[i],
+-				     drm_connector_first_mode(connector));
++				     drm_connector_first_mode(connector, width, height));
+ 		}
+ 
+ 		/*
+@@ -736,7 +736,7 @@
+ 		if (!modes[i]) {
+ 			mode_type = "first";
+ 			mode_replace(dev, &modes[i],
+-				     drm_connector_first_mode(connector));
++				     drm_connector_first_mode(connector, width, height));
+ 		}
+ 
+ 		/* last resort: use current mode */
+--- a/include/drm/drm_modes.h
++++ b/include/drm/drm_modes.h
+@@ -24,6 +24,8 @@
+  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-11-26: Add the mode probe order and declare drm_get_mode_status_name (MIT). */
++
+ #ifndef __DRM_MODES_H__
+ #define __DRM_MODES_H__
+ 
+@@ -376,6 +378,7 @@
+ 	 *    idea what they were meant for. Don't use.
+ 	 */
+ 	u8 type;
++	u32 gpud_probe_order;
+ 
+ 	/**
+ 	 * @expose_to_userspace:
+@@ -561,6 +564,7 @@
+ void drm_mode_prune_invalid(struct drm_device *dev,
+ 			    struct list_head *mode_list, bool verbose);
+ void drm_mode_sort(struct list_head *mode_list);
++const char *drm_get_mode_status_name(enum drm_mode_status status);
+ void drm_connector_list_update(struct drm_connector *connector);
+ 
+ /* parsing cmdline modes */

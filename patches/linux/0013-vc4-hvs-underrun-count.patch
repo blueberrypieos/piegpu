@@ -1,0 +1,42 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: count masked HVS underruns in the process
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-28
+
+Keep underrun counting and clear inherited flags during setup.
+The daemon does not use the former kernel diagnostic getter.
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -4,6 +4,7 @@
+  */
+ /* Modified 2026-11-28: Take the DRM device from the component bind data (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check the channel FIFO before its reset as well as after (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Keep process IRQ underrun accounting without the kernel diagnostic getter (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1504,6 +1505,8 @@
+ 			vc4_hvs_report_underrun(dev);
+ 
+ 			irqret = IRQ_HANDLED;
++		} else if (status & SCALER_DISPSTAT_EUFLOW(channel)) {
++			atomic_inc(&vc4->underrun);
+ 		}
+ 
+ 		if (status & SCALER_DISPSTAT_EOF(channel)) {
+@@ -1739,6 +1742,11 @@
+ 	HVS_WRITE(SCALER_DISPDITHER,
+ 		  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+ 
++
++	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_EUFLOW(0) |
++				   SCALER_DISPSTAT_EUFLOW(1) |
++				   SCALER_DISPSTAT_EUFLOW(2));
++
+ 	dispctrl = HVS_READ(SCALER_DISPCTRL);
+ 	dispctrl |= SCALER_DISPCTRL_DISPEIRQ(0) |
+ 		    SCALER_DISPCTRL_DISPEIRQ(1) |

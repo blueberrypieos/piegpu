@@ -1,0 +1,31 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: omit the optional firmware display-driver notification
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-26: Release process state while retaining console scan-out (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Finish vblank and queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Omit the optional firmware display notification (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom VC4 Graphics Driver
+@@ -399,11 +400,7 @@
+ 		goto err;
+ 
+ 	if (firmware && !firmware_kms()) {
+-		ret = rpi_firmware_property(firmware,
+-					    RPI_FIRMWARE_NOTIFY_DISPLAY_DONE,
+-					    NULL, 0);
+-		if (ret)
+-			drm_warn(drm, "Couldn't stop firmware display driver: %d\n", ret);
++		drm_info(drm, "firmware: skip optional NOTIFY_DISPLAY_DONE tag=0x30066; PIEGfx owns console handoff\n");
+ 
+ 		rpi_firmware_put(firmware);
+ 	}

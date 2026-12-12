@@ -1,0 +1,135 @@
+SPDX-License-Identifier: BSD-2-Clause AND MIT
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: import a DMA buffer held by the process
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-28
+
+The GPU service imports its retained IOSurface DMA buffer into
+the session DRM file through drm_gem_prime_dmabuf_to_handle.
+
+--- a/drivers/gpu/drm/drm_prime.c
++++ b/drivers/gpu/drm/drm_prime.c
+@@ -25,6 +25,8 @@
+  *      Rob Clark <rob.clark@linaro.org>
+  *
+  */
++/* Modified 2026-11-28: Import a DMA buffer held by the process (MIT). */
++
+ 
+ #include <linux/export.h>
+ #include <linux/dma-buf.h>
+@@ -275,31 +277,24 @@
+ EXPORT_SYMBOL(drm_gem_dmabuf_release);
+ 
+ /**
+- * drm_gem_prime_fd_to_handle - PRIME import function for GEM drivers
++ * drm_gem_prime_dmabuf_to_handle - PRIME import of a dma-buf the caller holds
+  * @dev: drm_device to import into
+  * @file_priv: drm file-private structure
+- * @prime_fd: fd id of the dma-buf which should be imported
++ * @dma_buf: DMA buffer retained by the caller
+  * @handle: pointer to storage for the handle of the imported buffer object
+  *
+- * This is the PRIME import function which must be used mandatorily by GEM
+- * drivers to ensure correct lifetime management of the underlying GEM object.
+- * The actual importing of GEM object from the dma-buf is done through the
+- * &drm_driver.gem_prime_import driver callback.
++ * Import the DMA buffer held by the in-process caller.
++ * The caller retains its reference.
+  *
+  * Returns 0 on success or a negative error code on failure.
+  */
+-int drm_gem_prime_fd_to_handle(struct drm_device *dev,
+-			       struct drm_file *file_priv, int prime_fd,
+-			       uint32_t *handle)
++int drm_gem_prime_dmabuf_to_handle(struct drm_device *dev,
++				   struct drm_file *file_priv,
++				   struct dma_buf *dma_buf, uint32_t *handle)
+ {
+-	struct dma_buf *dma_buf;
+ 	struct drm_gem_object *obj;
+ 	int ret;
+ 
+-	dma_buf = dma_buf_get(prime_fd);
+-	if (IS_ERR(dma_buf))
+-		return PTR_ERR(dma_buf);
+-
+ 	mutex_lock(&file_priv->prime.lock);
+ 
+ 	ret = drm_prime_lookup_buf_handle(&file_priv->prime,
+@@ -337,8 +332,6 @@
+ 	if (ret)
+ 		goto fail;
+ 
+-	dma_buf_put(dma_buf);
+-
+ 	return 0;
+ 
+ fail:
+@@ -346,13 +339,42 @@
+ 	 * to detach.. which seems ok..
+ 	 */
+ 	drm_gem_handle_delete(file_priv, *handle);
+-	dma_buf_put(dma_buf);
+ 	return ret;
+ 
+ out_unlock:
+ 	mutex_unlock(&dev->object_name_lock);
+ out_put:
+ 	mutex_unlock(&file_priv->prime.lock);
++	return ret;
++}
++EXPORT_SYMBOL(drm_gem_prime_dmabuf_to_handle);
++
++/**
++ * drm_gem_prime_fd_to_handle - PRIME import function for GEM drivers
++ * @dev: drm_device to import into
++ * @file_priv: drm file-private structure
++ * @prime_fd: fd id of the dma-buf which should be imported
++ * @handle: pointer to storage for the handle of the imported buffer object
++ *
++ * This is the PRIME import function which must be used mandatorily by GEM
++ * drivers to ensure correct lifetime management of the underlying GEM object.
++ * The actual importing of GEM object from the dma-buf is done through the
++ * &drm_driver.gem_prime_import driver callback.
++ *
++ * Returns 0 on success or a negative error code on failure.
++ */
++int drm_gem_prime_fd_to_handle(struct drm_device *dev,
++			       struct drm_file *file_priv, int prime_fd,
++			       uint32_t *handle)
++{
++	struct dma_buf *dma_buf;
++	int ret;
++
++	dma_buf = dma_buf_get(prime_fd);
++	if (IS_ERR(dma_buf))
++		return PTR_ERR(dma_buf);
++
++	ret = drm_gem_prime_dmabuf_to_handle(dev, file_priv, dma_buf, handle);
+ 	dma_buf_put(dma_buf);
+ 	return ret;
+ }
+--- a/include/drm/drm_prime.h
++++ b/include/drm/drm_prime.h
+@@ -28,6 +28,8 @@
+  *      Rob Clark <rob.clark@linaro.org>
+  *
+  */
++/* Modified 2026-11-28: Import a DMA buffer held by the process (MIT). */
++
+ 
+ #ifndef __DRM_PRIME_H__
+ #define __DRM_PRIME_H__
+@@ -67,6 +69,9 @@
+ 				      struct dma_buf_export_info *exp_info);
+ void drm_gem_dmabuf_release(struct dma_buf *dma_buf);
+ 
++int drm_gem_prime_dmabuf_to_handle(struct drm_device *dev,
++				   struct drm_file *file_priv,
++				   struct dma_buf *dma_buf, uint32_t *handle);
+ int drm_gem_prime_fd_to_handle(struct drm_device *dev,
+ 			       struct drm_file *file_priv, int prime_fd, uint32_t *handle);
+ struct dma_buf *drm_gem_prime_handle_to_dmabuf(struct drm_device *dev,

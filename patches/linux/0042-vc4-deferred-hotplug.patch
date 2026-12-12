@@ -1,0 +1,111 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: defer HDMI hotplug probing and remove duplicate EDID transactions
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -10,6 +10,7 @@
+ /* Modified 2026-11-28: Retry the EDID read while the hot-plug line stays high (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Omit firmware configuration advice in the process driver (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Request the audio and CEC clocks only when those features are enabled (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Defer hotplug detection, report HPD state and avoid duplicate EDID reads (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -378,8 +379,6 @@
+ 	 * Needs to be called for both connects and disconnects for HDMI
+ 	 * audio hotplug to work correctly.
+ 	 */
+-	drm_atomic_helper_connector_hdmi_hotplug(connector, status);
+-
+ 	/*
+ 	 * NOTE: This function should really be called with vc4_hdmi->mutex
+ 	 * held, but doing so results in reentrancy issues since
+@@ -883,6 +882,7 @@
+ {
+ 	struct vc4_hdmi *vc4_hdmi = ptr;
+ 
++	disable_work_sync(&vc4_hdmi->hpd_work);
+ 	disable_delayed_work_sync(&vc4_hdmi->scrambling_work);
+ 	disable_delayed_work_sync(&vc4_hdmi->edid_work);
+ }
+@@ -1878,6 +1878,7 @@
+ 	struct drm_device *drm = vc4_hdmi->connector.dev;
+ 	unsigned long flags;
+ 	u32 hotplug;
++	bool report;
+ 	int idx;
+ 
+ 	if (!drm_dev_enter(drm, &idx))
+@@ -1885,9 +1886,14 @@
+ 
+ 	spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);
+ 	hotplug = HDMI_READ(HDMI_HOTPLUG);
++	report = !vc4_hdmi->hpd_logged || vc4_hdmi->hpd_last != hotplug;
++	vc4_hdmi->hpd_last = hotplug;
++	vc4_hdmi->hpd_logged = true;
+ 	spin_unlock_irqrestore(&vc4_hdmi->hw_lock, flags);
+ 
+ 	drm_dev_exit(idx);
++	if (report)
++		drm_info(drm, "HPD %s raw=%#x mask=%#x connected=%u\n", vc4_hdmi->connector.name, hotplug, VC4_HDMI_HOTPLUG_CONNECTED, !!(hotplug & VC4_HDMI_HOTPLUG_CONNECTED));
+ 
+ 	return !!(hotplug & VC4_HDMI_HOTPLUG_CONNECTED);
+ }
+@@ -2435,14 +2441,23 @@
+ }
+ #endif
+ 
+-static irqreturn_t vc4_hdmi_hpd_irq_thread(int irq, void *priv)
++static void vc4_hdmi_hpd_work(struct work_struct *work)
+ {
+-	struct vc4_hdmi *vc4_hdmi = priv;
++	struct vc4_hdmi *vc4_hdmi = container_of(work, struct vc4_hdmi, hpd_work);
+ 	struct drm_connector *connector = &vc4_hdmi->connector;
+ 	struct drm_device *dev = connector->dev;
+ 
+ 	if (dev && dev->registered && !force_hotplug)
+ 		drm_connector_helper_hpd_irq_event(connector);
++}
++
++static irqreturn_t vc4_hdmi_hpd_irq_thread(int irq, void *priv)
++{
++	struct vc4_hdmi *vc4_hdmi = priv;
++	struct drm_device *dev = vc4_hdmi->connector.dev;
++
++	if (dev && dev->registered && !force_hotplug)
++		queue_work(system_wq, &vc4_hdmi->hpd_work);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -3278,6 +3293,7 @@
+ 	spin_lock_init(&vc4_hdmi->hw_lock);
+ 	INIT_DELAYED_WORK(&vc4_hdmi->scrambling_work, vc4_hdmi_scrambling_wq);
+ 	INIT_DELAYED_WORK(&vc4_hdmi->edid_work, vc4_hdmi_edid_work);
++	INIT_WORK(&vc4_hdmi->hpd_work, vc4_hdmi_hpd_work);
+ 
+ 	dev_set_drvdata(dev, vc4_hdmi);
+ 	encoder = &vc4_hdmi->encoder.base;
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.h
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.h
+@@ -1,5 +1,6 @@
+ /* Modified 2026-11-25: Declare the audio and CEC members only when those features are enabled (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Hold the EDID retry state (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retain deferred HDMI hotplug work for each encoder (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_HDMI_H_
+ #define _VC4_HDMI_H_
+ 
+@@ -133,6 +134,9 @@
+ 	struct drm_connector connector;
+ 
+ 	struct delayed_work scrambling_work;
++	struct work_struct hpd_work;
++	u32 hpd_last;
++	bool hpd_logged;
+ 
+ 
+ 	struct delayed_work edid_work;

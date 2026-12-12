@@ -1,0 +1,100 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: release imported CPU mappings at the end of each job
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2015-2018 Broadcom */
+ /* Modified 2026-11-28: Preserve imported scatterlist ownership and map CPU-job buffers (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Bracket imported CPU mappings per job (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: V3D GEM BO management support
+@@ -41,15 +42,8 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
+ 	struct v3d_bo *bo = to_v3d_bo(obj);
+ 
+-	if (bo->vaddr && drm_gem_is_imported(obj)) {
+-
+-		struct iosys_map map = IOSYS_MAP_INIT_VADDR(bo->vaddr);
+-
+-		dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
+-		bo->vaddr = NULL;
+-	} else if (bo->vaddr) {
++	if (bo->vaddr)
+ 		v3d_put_bo_vaddr(bo);
+-	}
+ 
+ 	v3d_mmu_remove_ptes(bo);
+ 
+@@ -201,7 +195,6 @@
+ 	return obj;
+ }
+ 
+-
+ int v3d_get_bo_vaddr(struct v3d_bo *bo)
+ {
+ 	struct drm_gem_shmem_object *obj = &bo->base;
+@@ -210,8 +203,10 @@
+ 		struct iosys_map map;
+ 		int ret;
+ 
+-		if (bo->vaddr)
++		if (bo->vaddr) {
++			bo->import_vmap_count++;
+ 			return 0;
++		}
+ 		ret = dma_buf_vmap_unlocked(obj->base.import_attach->dmabuf, &map);
+ 		if (ret)
+ 			return ret;
+@@ -220,6 +215,7 @@
+ 			return -EINVAL;
+ 		}
+ 		bo->vaddr = map.vaddr;
++		bo->import_vmap_count = 1;
+ 		return 0;
+ 	}
+ 
+@@ -230,9 +226,17 @@
+ 
+ void v3d_put_bo_vaddr(struct v3d_bo *bo)
+ {
++	if (drm_gem_is_imported(&bo->base.base)) {
++		struct iosys_map map = IOSYS_MAP_INIT_VADDR(bo->vaddr);
+ 
+-	if (drm_gem_is_imported(&bo->base.base))
++		if (WARN_ON(!bo->import_vmap_count))
++			return;
++		if (--bo->import_vmap_count)
++			return;
++		dma_buf_vunmap_unlocked(bo->base.base.import_attach->dmabuf, &map);
++		bo->vaddr = NULL;
+ 		return;
++	}
+ 	vunmap(bo->vaddr);
+ 	bo->vaddr = NULL;
+ }
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-28: Return CPU mapping errors for imported buffers (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Count imported CPU mappings per job (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -269,6 +270,7 @@
+ 	struct list_head unref_head;
+ 
+ 	void *vaddr;
++	unsigned int import_vmap_count;
+ };
+ 
+ static inline struct v3d_bo *

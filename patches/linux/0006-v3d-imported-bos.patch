@@ -1,0 +1,225 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: map imported V3D buffers for CPU jobs
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-28
+
+CPU jobs need exporter mappings and errors when mapping fails.
+An import failure must leave its scatterlist owned by the exporter.
+
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2015-2018 Broadcom */
++/* Modified 2026-11-28: Preserve imported scatterlist ownership and map CPU-job buffers (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: V3D GEM BO management support
+@@ -40,8 +41,15 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
+ 	struct v3d_bo *bo = to_v3d_bo(obj);
+ 
+-	if (bo->vaddr)
++	if (bo->vaddr && drm_gem_is_imported(obj)) {
++
++		struct iosys_map map = IOSYS_MAP_INIT_VADDR(bo->vaddr);
++
++		dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
++		bo->vaddr = NULL;
++	} else if (bo->vaddr) {
+ 		v3d_put_bo_vaddr(bo);
++	}
+ 
+ 	v3d_mmu_remove_ptes(bo);
+ 
+@@ -184,6 +192,8 @@
+ 
+ 	ret = v3d_bo_create_finish(obj);
+ 	if (ret) {
++
++		to_v3d_bo(obj)->base.sgt = NULL;
+ 		drm_gem_shmem_free(&to_v3d_bo(obj)->base);
+ 		return ERR_PTR(ret);
+ 	}
+@@ -191,16 +201,38 @@
+ 	return obj;
+ }
+ 
+-void v3d_get_bo_vaddr(struct v3d_bo *bo)
++
++int v3d_get_bo_vaddr(struct v3d_bo *bo)
+ {
+ 	struct drm_gem_shmem_object *obj = &bo->base;
+ 
++	if (drm_gem_is_imported(&obj->base)) {
++		struct iosys_map map;
++		int ret;
++
++		if (bo->vaddr)
++			return 0;
++		ret = dma_buf_vmap_unlocked(obj->base.import_attach->dmabuf, &map);
++		if (ret)
++			return ret;
++		if (map.is_iomem) {
++			dma_buf_vunmap_unlocked(obj->base.import_attach->dmabuf, &map);
++			return -EINVAL;
++		}
++		bo->vaddr = map.vaddr;
++		return 0;
++	}
++
+ 	bo->vaddr = vmap(obj->pages, obj->base.size >> PAGE_SHIFT, VM_MAP,
+ 			 pgprot_writecombine(PAGE_KERNEL));
++	return bo->vaddr ? 0 : -ENOMEM;
+ }
+ 
+ void v3d_put_bo_vaddr(struct v3d_bo *bo)
+ {
++
++	if (drm_gem_is_imported(&bo->base.base))
++		return;
+ 	vunmap(bo->vaddr);
+ 	bo->vaddr = NULL;
+ }
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2015-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Return CPU mapping errors for imported buffers (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -552,7 +553,7 @@
+ void v3d_free_object(struct drm_gem_object *gem_obj);
+ struct v3d_bo *v3d_bo_create(struct drm_device *dev, struct drm_file *file_priv,
+ 			     size_t size);
+-void v3d_get_bo_vaddr(struct v3d_bo *bo);
++int v3d_get_bo_vaddr(struct v3d_bo *bo);
+ void v3d_put_bo_vaddr(struct v3d_bo *bo);
+ int v3d_create_bo_ioctl(struct drm_device *dev, void *data,
+ 			struct drm_file *file_priv);
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2018 Broadcom */
++/* Modified 2026-11-28: Propagate imported CPU-buffer mapping failures (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -426,6 +427,19 @@
+ 	return fence;
+ }
+ 
++
++static bool
++v3d_cpu_job_map(struct v3d_cpu_job *job, struct v3d_bo *bo)
++{
++	int ret = v3d_get_bo_vaddr(bo);
++
++	if (ret) {
++		DRM_DEBUG("CPU job %d: a BO without a kernel mapping: %d\n", job->job_type, ret);
++		dma_fence_set_error(&job->base.base.s_fence->finished, ret);
++	}
++	return ret == 0;
++}
++
+ static void
+ v3d_rewrite_csd_job_wg_counts_from_indirect(struct v3d_cpu_job *job)
+ {
+@@ -436,8 +450,12 @@
+ 	struct v3d_dev *v3d = job->base.v3d;
+ 	u32 num_batches, *wg_counts;
+ 
+-	v3d_get_bo_vaddr(bo);
+-	v3d_get_bo_vaddr(indirect);
++	if (!v3d_cpu_job_map(job, bo))
++		return;
++	if (!v3d_cpu_job_map(job, indirect)) {
++		v3d_put_bo_vaddr(bo);
++		return;
++	}
+ 
+ 	wg_counts = (uint32_t *)(bo->vaddr + indirect_csd->offset);
+ 
+@@ -477,18 +495,20 @@
+ 	struct v3d_timestamp_query_info *timestamp_query = &job->timestamp_query;
+ 	struct v3d_bo *bo = to_v3d_bo(job->base.bo[0]);
+ 	u8 *value_addr;
+-
+-	v3d_get_bo_vaddr(bo);
++	bool mapped = v3d_cpu_job_map(job, bo);
+ 
+ 	for (int i = 0; i < timestamp_query->count; i++) {
+-		value_addr = ((u8 *)bo->vaddr) + timestamp_query->queries[i].offset;
+-		*((u64 *)value_addr) = i == 0 ? ktime_get_ns() : 0ull;
++		if (mapped) {
++			value_addr = ((u8 *)bo->vaddr) + timestamp_query->queries[i].offset;
++			*((u64 *)value_addr) = i == 0 ? ktime_get_ns() : 0ull;
++		}
+ 
+ 		drm_syncobj_replace_fence(timestamp_query->queries[i].syncobj,
+ 					  job->base.done_fence);
+ 	}
+ 
+-	v3d_put_bo_vaddr(bo);
++	if (mapped)
++		v3d_put_bo_vaddr(bo);
+ }
+ 
+ static void
+@@ -498,17 +518,19 @@
+ 	struct v3d_timestamp_query *queries = timestamp_query->queries;
+ 	struct v3d_bo *bo = to_v3d_bo(job->base.bo[0]);
+ 	u8 *value_addr;
+-
+-	v3d_get_bo_vaddr(bo);
++	bool mapped = v3d_cpu_job_map(job, bo);
+ 
+ 	for (int i = 0; i < timestamp_query->count; i++) {
+-		value_addr = ((u8 *)bo->vaddr) + queries[i].offset;
+-		*((u64 *)value_addr) = 0;
++		if (mapped) {
++			value_addr = ((u8 *)bo->vaddr) + queries[i].offset;
++			*((u64 *)value_addr) = 0;
++		}
+ 
+ 		drm_syncobj_replace_fence(queries[i].syncobj, NULL);
+ 	}
+ 
+-	v3d_put_bo_vaddr(bo);
++	if (mapped)
++		v3d_put_bo_vaddr(bo);
+ }
+ 
+ static void write_to_buffer_32(u32 *dst, unsigned int idx, u32 value)
+@@ -544,8 +566,12 @@
+ 	u8 *data;
+ 	int i;
+ 
+-	v3d_get_bo_vaddr(bo);
+-	v3d_get_bo_vaddr(timestamp);
++	if (!v3d_cpu_job_map(job, bo))
++		return;
++	if (!v3d_cpu_job_map(job, timestamp)) {
++		v3d_put_bo_vaddr(bo);
++		return;
++	}
+ 
+ 	data = ((u8 *)bo->vaddr) + copy->offset;
+ 
+@@ -649,7 +675,8 @@
+ 	bool available, write_result;
+ 	u8 *data;
+ 
+-	v3d_get_bo_vaddr(bo);
++	if (!v3d_cpu_job_map(job, bo))
++		return;
+ 
+ 	data = ((u8 *)bo->vaddr) + copy->offset;
+ 

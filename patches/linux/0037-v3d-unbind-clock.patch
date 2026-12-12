@@ -1,0 +1,37 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: balance V3D clock references before kernel power-off
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Balance V3D clocks after probe failure and unbind (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -458,6 +459,10 @@
+ drm_unregister:
+ 	drm_dev_unregister(drm);
+ runtime_pm_put:
++	if (!IS_ENABLED(CONFIG_PM)) {
++		v3d_power_quiesce(v3d);
++		clk_disable_unprepare(v3d->clk);
++	}
+ 	pm_runtime_put_sync_suspend(dev);
+ gem_destroy:
+ 	v3d_gem_destroy(drm);
+@@ -507,6 +512,7 @@
+ 
+ 
+ 	v3d_power_quiesce(v3d);
++	clk_disable_unprepare(v3d->clk);
+ 
+ 	v3d_gem_destroy(drm);
+ 

@@ -1,0 +1,27 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Publish mapping failures to the owning session
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -2,6 +2,7 @@
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Allocate pooled page tables and isolate mapping errors (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Publish session mapping failures before reporting them (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
+@@ -416,7 +417,7 @@
+ 			int error = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
+ 				       GFP_KERNEL, &mapped);
+ 			if (error || mapped != pgsize * pgcount || mapped > len) {
+-				mmu->gpud_error=error ?: -EIO;
++				WRITE_ONCE(mmu->gpud_error,error ?: -EIO);
+                 u64 end=iova+min(mapped,len),unwind=start_iova;
+                 while (unwind<end) {
+                     size_t count,size=get_pgsize(unwind,end-unwind,&count);

@@ -1,0 +1,68 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4: the TXP's writeback, the BCM2711's (brcm,bcm2835-txp), now that
+vc4_txp.c is compiled in place of 0003's empty driver: a writeback
+connector on a CRTC of its own, which composes the planes into a buffer
+in memory once for each commit that gives it one (WRITEBACK_FB_ID). It
+is how the display is checked with no sink and no capture card. The
+BCM2712's MOP and MOPLET, in the same file, have not been tried: the
+driver matches them only when vc4_txp_piedrm_mop() asks for it before
+vc4 registers its drivers (piedrm's boot-arg piedrm_mop=1). Otherwise
+they match no device, vc4's component match leaves them out, and the
+BCM2712 has the CRTCs, planes and HVS channels it had without a TXP.
+
+diff -ruN a/drivers/gpu/drm/vc4/vc4_drv.h b/drivers/gpu/drm/vc4/vc4_drv.h
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2015 Broadcom
+  */
++/* Modified 2026-11-28: Let the process driver choose the TXP match table (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -1060,6 +1061,7 @@
+ 
+ /* vc4_txp.c */
+ extern struct platform_driver vc4_txp_driver;
++void vc4_txp_piedrm_mop(bool mop);
+ void vc4_txp_connector_reset(struct drm_connector *connector);
+ 
+ /* vc4_irq.c */
+--- a/drivers/gpu/drm/vc4/vc4_txp.c
++++ b/drivers/gpu/drm/vc4/vc4_txp.c
+@@ -6,6 +6,7 @@
+  *	Eric Anholt <eric@anholt.net>
+  *	Boris Brezillon <boris.brezillon@bootlin.com>
+  */
++/* Modified 2026-11-28: Match only the BCM2711 TXP unless the process driver asks for MOP and MOPLET (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ #include <linux/component.h>
+@@ -684,11 +685,23 @@
+ 	{ /* sentinel */ },
+ };
+ 
++
++static const struct of_device_id vc4_txp_dt_match_txp[] = {
++	{ .compatible = "brcm,bcm2835-txp", .data = &bcm2835_txp_data },
++	{ /* sentinel */ },
++};
++
+ struct platform_driver vc4_txp_driver = {
+ 	.probe = vc4_txp_probe,
+ 	.remove = vc4_txp_remove,
+ 	.driver = {
+ 		.name = "vc4_txp",
+-		.of_match_table = vc4_txp_dt_match,
++		.of_match_table = vc4_txp_dt_match_txp,
+ 	},
+ };
++
++
++void vc4_txp_piedrm_mop(bool mop)
++{
++	vc4_txp_driver.driver.of_match_table = mop ? vc4_txp_dt_match : vc4_txp_dt_match_txp;
++}

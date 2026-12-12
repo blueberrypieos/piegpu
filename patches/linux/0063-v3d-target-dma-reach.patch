@@ -1,0 +1,39 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Admit native DMA from the measured target mask
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Clear and verify MMU addresses before retiring backing (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Use target DMA reach for native page-table admission (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -265,7 +266,10 @@
+     int access_error = lkpi_darwin_io_status();
+     if (access_error) { mutex_unlock(&v3d->mmu_lock); return access_error; }
+     u32 bits = 30 + V3D_GET_FIELD(debug, V3D_MMU_PA_WIDTH);
+-    u64 mask = gpud_gpu_address_mask(bits);
++    u64 mask = gpud_gpu_dma_mask();
++    if (!mask || mask>gpud_gpu_address_mask(bits) || (gpud_gpu_dma_verified() && mask!=gpud_gpu_address_mask(bits))) {
++        mutex_unlock(&v3d->mmu_lock); return -ERANGE;
++    }
+     if (v3d->pa_bits && (bits != v3d->pa_bits || mask != v3d->dma_mask)) {
+         dev_err(v3d->drm.dev, "GPU MMU reach at setup raw=%#x expected=%#x bits=%u expected=%u mask=%#llx expected=%#llx\n",
+                 debug, v3d->mmu_debug, bits, v3d->pa_bits, mask, v3d->dma_mask);
+@@ -277,8 +281,6 @@
+     v3d->mmu_debug = debug;
+     v3d->pa_bits = bits;
+     v3d->dma_mask = mask;
+-    int configured = gpud_gpu_set_dma_mask(mask);
+-    if (configured) panic("GPU DMA mask configuration mask=%#llx result=%d expected=0", mask, configured);
+     if (gpud_gpu_validate_dma(virt_to_phys(v3d->pt), v3d->pt_paddr, 4096 * 1024) ||
+         gpud_gpu_validate_dma(virt_to_phys(v3d->mmu_scratch), v3d->mmu_scratch_paddr, 4096))
+         panic("GPU MMU table or scratch backing validation failed");

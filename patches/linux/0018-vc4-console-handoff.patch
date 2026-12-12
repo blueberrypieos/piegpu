@@ -1,0 +1,87 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Keep verified console scan-out running during process teardown. PIEGfx owns
+the retained storage and snapshot. Quiesce interrupt handlers and work before
+releasing active plane and CRTC states while HVS metadata is still valid.
+Display-list metadata is freed without changing SRAM. Failed handoffs shut down.
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2013 Red Hat
+  */
+ /* Modified 2026-11-28: Turn the outputs off before the device is unplugged (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Release process state while retaining console scan-out (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom VC4 Graphics Driver
+@@ -21,6 +22,7 @@
+  * driver.
+  */
+ 
++#include "gpud.h"
+ #include <linux/aperture.h>
+ #include <linux/clk.h>
+ #include <linux/component.h>
+@@ -31,6 +33,7 @@
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/workqueue.h>
+ #include <linux/dma-direct.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+@@ -444,8 +447,23 @@
+ 	struct drm_device *drm = dev_get_drvdata(dev);
+ 
+ 
+-	drm_atomic_helper_shutdown(drm);
+-	drm_dev_unplug(drm);
++    if (gpud_preserve_scanout()) {
++        struct drm_plane *plane;
++        drm_dev_unplug(drm);
++        gpud_interrupt_quiesce();
++        flush_workqueue(system_unbound_wq);
++        flush_workqueue(system_wq);
++        drm_for_each_plane(plane, drm) {
++            if (plane->state && plane->funcs->atomic_destroy_state) {
++                plane->funcs->atomic_destroy_state(plane, plane->state);
++                plane->state = NULL;
++            }
++        }
++        drm_mode_config_reset(drm);
++    } else {
++        drm_atomic_helper_shutdown(drm);
++        drm_dev_unplug(drm);
++    }
+ 	dev_set_drvdata(dev, NULL);
+ }
+ 
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-28: Take the DRM device from the component bind data (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check the channel FIFO before its reset as well as after (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep process IRQ underrun accounting without the kernel diagnostic getter (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Release host display-list metadata after handoff (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -23,6 +24,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include "gpud.h"
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/platform_device.h>
+@@ -682,7 +684,7 @@
+ 	 * Likewise if the allocation was only checked and never programmed, we
+ 	 * can destroy the allocation immediately.
+ 	 */
+-	if (kunit_get_current_test() || !alloc->dlist_programmed) {
++	if (gpud_preserve_scanout() || kunit_get_current_test() || !alloc->dlist_programmed) {
+ 		spin_lock_irqsave(&hvs->mm_lock, flags);
+ 		vc4_hvs_free_dlist_entry_locked(hvs, alloc);
+ 		spin_unlock_irqrestore(&hvs->mm_lock, flags);

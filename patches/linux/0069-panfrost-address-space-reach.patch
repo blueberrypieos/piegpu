@@ -1,0 +1,128 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Record which sessions map each GPU object, so Mali storage can be released per address space
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-09
+
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Propagate power failures and preserve runtime retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Keep pooled tables and mapping failures within their session (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-09: Record the sessions that map each GPU object (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __PANFROST_DEVICE_H__
+ #define __PANFROST_DEVICE_H__
+@@ -188,6 +189,7 @@
+ struct panfrost_mmu {
+ 	struct lkpi_panfrost_pool *gpud_tables;
+ 	int gpud_error;
++	u64 gpud_session;
+ 	struct panfrost_device *pfdev;
+ 	struct kref refcount;
+ 	struct io_pgtable_cfg pgtbl_cfg;
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-12-06: Allocate pooled page tables and isolate mapping errors (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Publish session mapping failures before reporting them (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Propagate page-table publication failures to the owning MMU (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-09: Record the sessions that map each GPU object (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
+@@ -456,6 +457,7 @@
+ 	int ret = mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+ 		   prot, sgt);
+ 	if (ret) return ret;
++	pie_panfrost_reach(mapping->mmu, sgt, 1);
+ 	mapping->active = true;
+ 
+ 	return 0;
+@@ -494,6 +496,12 @@
+ 
+ 	panfrost_mmu_flush_range(pfdev, mapping->mmu,
+ 				 mapping->mmnode.start << PAGE_SHIFT, len);
++	if (!bo->is_heap)
++		pie_panfrost_reach(mapping->mmu, bo->base.sgt, -1);
++	else if (bo->sgts)
++		for (size_t i = 0; i < bo->base.base.size / SZ_2M; i++)
++			if (bo->sgts[i].sgl)
++				pie_panfrost_reach(mapping->mmu, &bo->sgts[i], -1);
+ 	mapping->active = false;
+     int access=lkpi_darwin_io_end();
+     if (access) WRITE_ONCE(mapping->mmu->gpud_error,access);
+@@ -652,6 +660,7 @@
+ 		goto err_map;
+ 	}
+ 
++	pie_panfrost_reach(bomapping->mmu, sgt, 1);
+ 	bomapping->active = true;
+ 	bo->heap_rss_size += SZ_2M;
+ 
+@@ -760,6 +769,7 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	mmu->pfdev = pfdev;
++	mmu->gpud_session = gpud_gpu_reach_session();
+ 	mmu->gpud_tables=lkpi_panfrost_pool_create(budget);
+ 	if (!mmu->gpud_tables) { kfree(mmu); return ERR_PTR(-ENOMEM); }
+ 	spin_lock_init(&mmu->mm_lock);
+--- a/drivers/gpu/drm/panfrost/pie_panfrost.c
++++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
+@@ -2,6 +2,8 @@
+ /* Copyright (c) 2026 The Blueberry Pie OS Authors */
+ #include <linux/io.h>
+ #include <linux/pm_runtime.h>
++#include <linux/scatterlist.h>
++#include <lkpi/lkpi.h>
+ #include "gpud_gpu_lifecycle.h"
+ #include "gpud_gpu_memory.h"
+ #include <drm/drm_drv.h>
+@@ -19,11 +21,43 @@
+ #include "panfrost_devfreq.h"
+ #include "panfrost_perfcnt.h"
+ #include "panfrost_dump.h"
++static void reach_lock(void *context) { spin_lock(&((struct panfrost_device *)context)->as_lock); }
++static void reach_unlock(void *context) { spin_unlock(&((struct panfrost_device *)context)->as_lock); }
++static unsigned int reach_slots(void *context,const unsigned long long *sessions,unsigned int count,int all)
++{
++    struct panfrost_device *native=context;
++    struct panfrost_mmu *mmu;
++    unsigned int slots=0;
++    list_for_each_entry(mmu,&native->as_lru_list,list) {
++        if (mmu->as<0 || mmu->as>=16) continue;
++        int named=all;
++        for (unsigned int i=0;!named && i<count;i++) named=sessions[i]==mmu->gpud_session;
++        if (named) slots|=1U<<mmu->as;
++    }
++    return slots;
++}
++static struct gpud_gpu_reach_ops reach_ops={.lock=reach_lock,.unlock=reach_unlock,.slots=reach_slots};
++void pie_panfrost_reach(struct panfrost_mmu *mmu,struct sg_table *sgt,int delta)
++{
++    struct scatterlist *sg;
++    unsigned int i;
++    void *last=NULL;
++    if (!sgt) { gpud_gpu_reach_map(NULL,mmu->gpud_session,delta); return; }
++    for_each_sgtable_sg(sgt,sg,i) {
++        struct page *page=sg_page(sg);
++        void *md=page && page->lkpi_range?page->lkpi_range->md:NULL;
++        if (md && md==last) continue;
++        gpud_gpu_reach_map(md,mmu->gpud_session,delta);
++        last=md;
++    }
++}
+ int pie_panfrost_startup(struct drm_device *device)
+ {
+     struct panfrost_device *native=device->dev_private;
+     u32 mask=readl(native->iomem+MMU_INT_MASK);
+     panfrost_mmu_reset(native);
++    reach_ops.context=native;
++    gpud_gpu_reach_register(&reach_ops);
+     dev_info(native->dev,"MMU startup mask_before=%#x mask_after=%#x",mask,readl(native->iomem+MMU_INT_MASK));
+     return 0;
+ }

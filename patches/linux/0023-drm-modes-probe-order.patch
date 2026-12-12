@@ -1,0 +1,48 @@
+SPDX-License-Identifier: BSD-2-Clause AND X11
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: record the probe order of each connector mode
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/drm_modes.c
++++ b/drivers/gpu/drm/drm_modes.c
+@@ -29,6 +29,8 @@
+  * the sale, use or other dealings in this Software without prior written
+  * authorization from the copyright holder(s) and author(s).
+  */
++/* Modified 2026-11-26: Record the probe order of each connector mode (X11). */
++
+ 
+ #include <linux/ctype.h>
+ #include <linux/export.h>
+@@ -113,6 +115,8 @@
+ {
+ 	WARN_ON(!mutex_is_locked(&connector->dev->mode_config.mutex));
+ 
++	mode->gpud_probe_order = list_empty(&connector->probed_modes) ? 1 :
++		list_last_entry(&connector->probed_modes, struct drm_display_mode, head)->gpud_probe_order + 1;
+ 	list_add_tail(&mode->head, &connector->probed_modes);
+ }
+ EXPORT_SYMBOL(drm_mode_probed_add);
+@@ -1899,6 +1903,7 @@
+ 			if (!drm_mode_equal(pmode, mode))
+ 				continue;
+ 
++			u32 probe_order = mode->status == MODE_STALE ? 0 : mode->gpud_probe_order;
+ 			found_it = true;
+ 
+ 			/*
+@@ -1923,6 +1928,11 @@
+ 				mode->type |= pmode->type;
+ 			}
+ 
++			if (probe_order && probe_order < mode->gpud_probe_order)
++				mode->gpud_probe_order = probe_order;
++			if (pmode->gpud_probe_order && pmode->gpud_probe_order < mode->gpud_probe_order)
++				mode->gpud_probe_order = pmode->gpud_probe_order;
++
+ 			list_del(&pmode->head);
+ 			drm_mode_destroy(connector->dev, pmode);
+ 			break;

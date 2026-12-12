@@ -1,0 +1,1569 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+v3d's submit and perfmon ioctls hardened against what any process hands
+them (its render node is every process's): the fixes upstream has made to
+v3d's CPU jobs and perfmons since the Raspberry Pi tree vendored here,
+backported, and the same kinds of bug fixed where an audit of v3d's other
+ioctls found them.
+
+From upstream (torvalds/linux, drivers/gpu/drm/v3d):
+- b0fe80c0b925 "drm/v3d: Fix use-after-free of CPU job query arrays on
+  error path": SUBMIT_CPU's failure path freed the job (v3d_job_cleanup),
+  then read its query arrays to free them, and through NULL when
+  v3d_job_init had failed (v3d_job_deallocate cleared the pointer). The CPU
+  job's kref destructor, v3d_cpu_job_free, frees them (and puts their
+  syncobjs), for the scheduler and the ioctl alike.
+- 6eb6e5acafa4 "drm/v3d: Release indirect CSD GEM reference on CPU job
+  free": the indirect BO's reference was never put.
+- 2f8b8593c783 "drm/v3d: Reject invalid indirect BO handle in indirect CSD
+  setup": an unknown indirect handle was kept as NULL, which the CPU job
+  then dereferenced in run_job.
+- 671b7825dbfe "drm/v3d: bound CPU-job query writes to their destination
+  BO" (v3d_cpu_job_bounds_check): the queries' offsets, the copies'
+  offset + (count - 1) * stride with their slots, the indirect CSD's counts
+  and uniform indices, all the caller's, were used unchecked: a CPU job
+  read and wrote past its BO's kernel mapping, and since patch 0006 that
+  may be an imported IOSurface's.
+- 57d78cbc16c9 "drm/v3d: Extract v3d_job_add_syncobjs() helper" (with
+  job->queue), 719ea1f03984 "drm/v3d: Make
+  v3d_get_cpu_indirect_csd_params() a pure parser", and the order of
+  things in 2611e1dc361b "drm/v3d: Refactor CPU ioctl into unified
+  submission chain" (with the struct v3d_submit commits before it):
+  SUBMIT_CPU initialises its job before it parses the extensions into it
+  (as v3d_submit_add_job() does), adds its syncobjs once they are known,
+  and makes the indirect CSD's jobs only once the CPU job is good. It
+  called v3d_job_cleanup, and drm_sched_job_cleanup through a NULL
+  s_fence, on a job never initialised whenever it had no CPU-job
+  extension or one failed to parse; and the indirect CSD's parser made
+  the CSD and clean jobs and locked their BOs, which nothing unlocked or
+  freed when the ioctl failed after it. Without drm_exec here, one
+  ww_acquire_ctx locks all of the submission's BOs: the clean job takes
+  the CPU job's BO too (v3d_job_add_bo, unless it has it, as drm_exec's
+  DRM_EXEC_IGNORE_DUPLICATES). Two contexts, each holding a BO the other
+  wanted, waited for ever in the one thread.
+- 7d64136e0f08 "drm/v3d: Ensure atomic submissions in v3d_submit_jobs()":
+  v3d_push_jobs arms a submission's jobs, makes each wait for the one
+  before, and pushes them all, every job's fence failed if a dependency
+  cannot be added (run_job then skips it; the CPU and cache-clean jobs
+  now check, as the others did). A failure after a push used to
+  v3d_job_cleanup a job the scheduler had.
+- ae7676952790 "drm/v3d: Fix vaddr leak when indirect CSD has zeroed
+  workgroups" and 7f93fad5ea0a "drm/v3d: Skip CSD when it has zeroed
+  workgroups" (the hardware takes 0 for 65536).
+- 6bf7e2affc6e "drm/v3d: Fix global performance monitor reference
+  counting": PERFMON_SET_GLOBAL kept its lookup's reference when it
+  refused (EBUSY, or a clear with no global perfmon), and neither its
+  clear nor a DESTROY of the global perfmon put the reference it kept for
+  it: the perfmon leaked.
+- a57c0d30f824 "drm/v3d: Refactor perfmon locking": v3d->active_perfmon,
+  the perfmon programmed into the GPU's counters, was read and written
+  without a lock or a reference by the queues' threads, the reset and the
+  perfmon ioctls, and nothing stopped a job's perfmon when the job ended: one
+  destroyed (or its file closed) while its job waited or ran stayed the
+  active one, freed, for the next job, reset or GET_VALUES to use. A
+  device-wide lock (v3d->perfmon_state; here a sleeping one, as all the
+  LinuxKPI's spinlocks are, the interrupt handlers being threads) now
+  guards it and the global perfmon, which SUBMIT_CL and SUBMIT_CSD read
+  under it; a job's perfmon stops when its interrupt signals the job, and
+  on its timeout before the reset (which re-arms the active one's
+  counters); SET_GLOBAL, its clear, DESTROY and GET_VALUES (which reads
+  the counters without stopping them) take the lock. Its runtime PM pause
+  and resume (v3d_power.c) are left out: CONFIG_PM is off here. Two
+  changes are ours: v3d_perfmon_start keeps a perfmon active already, and
+  stops (capturing) another one first, as v3d_switch_perfmon did, since
+  without 9cf5cbd86481 (not taken, below) jobs of two perfmons may run at
+  once on two queues; and the active perfmon holds a reference of its own,
+  so that however its job ends (a resubmit after a GPU reset that skips
+  it among the ways) it never names a freed one (v3d_gem_destroy puts
+  that of one still active then).
+(fb44d589bf31, an empty multisync extension's loop, is in the tree
+already.)
+
+Ours, which upstream does not have (its master and drm-misc-next of
+2026-10-21):
+- The query arrays freed twice when an extension's parser failed: the
+  parser freed them, and the CPU job's destructor again (here kfree's
+  "freed twice" panic). v3d_timestamp_query_info_free and
+  v3d_performance_query_info_free forget what they free.
+- A CPU job's reads and writes aligned to their size
+  (v3d_cpu_job_align_check): an IOSurface its process made
+  cache-inhibited has a kernel mapping of Device memory, where an
+  unaligned access faults, in the scheduler's thread. Vulkan's rules for
+  query slots, copy offsets and strides, and dispatch offsets keep Mesa's
+  aligned.
+- SUBMIT_CL, SUBMIT_TFU and SUBMIT_CSD returned from a failed extension
+  without putting the out syncobjs of a multisync extension parsed
+  before it.
+- The indirect CSD's workgroup size refused unless 1 to 256 (V3D's
+  limit): a size of 0 made no batches, a batch count of -1 before V3D
+  7.1.6 (the WARN_ON). Its workgroup counts, which the CPU job reads from
+  a BO its process may still be writing, read once; a dispatch with a
+  count that does not fit its 16-bit field, or whose workgroups or
+  batches do not fit 32 bits (check_mul_overflow), skipped as one with a
+  count of 0 is: the shifts and the product wrapped, and the CSD job ran
+  some other dispatch, its uniforms given counts it did not have.
+- PERFMON_SET_GLOBAL looked its perfmon up under the file's perfmon lock
+  and made it the global one under perfmon_state's: a DESTROY of the same
+  id from another thread between the two found it not yet the global
+  perfmon, and the one installed after it stayed global, in no file's
+  idr, its references never put (and SET_GLOBAL EBUSY for every file
+  until a clear). It holds the file's lock throughout now, taking
+  perfmon_state's under it as v3d_perfmon_close_file() does.
+The other ioctls (CREATE_BO, MMAP_BO, GET_BO_OFFSET, WAIT_BO, GET_PARAM,
+PERFMON_CREATE, _DESTROY, _GET_VALUES, _GET_COUNTER) refuse unknown
+handles and check their sizes and indices already.
+
+Not taken: the rest of upstream's struct v3d_submit and drm_exec rework,
+its stats references (patch 0007 does its own), 9cf5cbd86481 "drm/v3d:
+Serialize jobs across queues when a perfmon is attached" (a perfmon may
+count other queues' jobs that run alongside its own: what it counts, not
+memory, is at stake), and "drm/v3d: Associate BOs with every job that
+accesses them" (a CSD job's BOs stay its clean job's, which waits for
+their writers).
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Return CPU mapping errors for imported buffers (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -82,9 +83,6 @@
+ 	 */
+ 	refcount_t refcnt;
+ 
+-	/* Protects perfmon stop, as it can be invoked from multiple places. */
+-	struct mutex lock;
+-
+ 	/* Number of counters activated in this perfmon instance
+ 	 * (should be less than DRM_V3D_MAX_PERF_COUNTERS).
+ 	 */
+@@ -172,8 +170,14 @@
+ 
+ 	struct v3d_queue_state queue[V3D_MAX_QUEUES];
+ 
+-	/* Used to track the active perfmon if any. */
+-	struct v3d_perfmon *active_perfmon;
++
++	struct {
++
++		spinlock_t lock;
++
++
++		struct v3d_perfmon *active;
++	} perfmon_state;
+ 
+ 	/* Protects bo_stats */
+ 	struct mutex bo_lock;
+@@ -315,6 +319,9 @@
+ 
+ 	struct v3d_dev *v3d;
+ 
++
++	enum v3d_queue queue;
++
+ 	/* This is the array of BOs that were looked up at the start
+ 	 * of submission.
+ 	 */
+@@ -420,6 +427,9 @@
+ 	/* Clean cache job associated to the Indirect CSD job */
+ 	struct v3d_job *clean_job;
+ 
++
++	struct drm_v3d_submit_csd args;
++
+ 	/* Offset within the BO where the workgroup counts are stored */
+ 	u32 offset;
+ 
+@@ -433,9 +443,6 @@
+ 
+ 	/* Indirect BO */
+ 	struct drm_gem_object *indirect;
+-
+-	/* Context of the Indirect CSD job */
+-	struct ww_acquire_ctx acquire_ctx;
+ };
+ 
+ struct v3d_timestamp_query_info {
+@@ -652,6 +659,9 @@
+ void v3d_perfmon_start(struct v3d_dev *v3d, struct v3d_perfmon *perfmon);
+ void v3d_perfmon_stop(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
+ 		      bool capture);
++void v3d_perfmon_stop_locked(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
++			     bool capture);
++void v3d_perfmon_resume(struct v3d_dev *v3d);
+ struct v3d_perfmon *v3d_perfmon_find(struct v3d_file_priv *v3d_priv, int id);
+ void v3d_perfmon_open_file(struct v3d_file_priv *v3d_priv);
+ void v3d_perfmon_close_file(struct v3d_file_priv *v3d_priv);
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -138,7 +139,8 @@
+ 	v3d_mmu_set_page_table(v3d);
+ 	v3d_irq_reset(v3d);
+ 
+-	v3d_perfmon_stop(v3d, v3d->active_perfmon, false);
++
++	v3d_perfmon_resume(v3d);
+ 
+ 	trace_v3d_reset_end(dev);
+ }
+@@ -287,6 +289,7 @@
+ 	}
+ 
+ 	spin_lock_init(&v3d->mm_lock);
++	spin_lock_init(&v3d->perfmon_state.lock);
+ 	ret = drmm_mutex_init(dev, &v3d->bo_lock);
+ 	if (ret)
+ 		return ret;
+@@ -341,6 +344,10 @@
+ 	v3d_sched_fini(v3d);
+ 	v3d_gemfs_fini(v3d);
+ 
++
++	scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock)
++		v3d_perfmon_stop_locked(v3d, v3d->perfmon_state.active, false);
++
+ 	/* Waiting for jobs to finish would need to be done before
+ 	 * unregistering V3D.
+ 	 */
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Ignore interrupts while V3D is not powered (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -89,9 +90,12 @@
+ 		     void (*trace_irq)(struct drm_device *, uint64_t))
+ {
+ 	struct v3d_queue_state *queue = &v3d->queue[q];
+-	struct v3d_fence *fence = to_v3d_fence(queue->active_job->irq_fence);
++	struct v3d_job *job = queue->active_job;
++	struct v3d_fence *fence = to_v3d_fence(job->irq_fence);
+ 
+-	v3d_job_update_stats(queue->active_job, q);
++	v3d_perfmon_stop(v3d, job->perfmon, true);
++
++	v3d_job_update_stats(job, q);
+ 	trace_irq(&v3d->drm, fence->seqno);
+ 
+ 	queue->active_job = NULL;
+--- a/drivers/gpu/drm/v3d/v3d_perfmon.c
++++ b/drivers/gpu/drm/v3d/v3d_perfmon.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2021 Raspberry Pi
+  */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+@@ -220,26 +221,15 @@
+ 
+ void v3d_perfmon_put(struct v3d_perfmon *perfmon)
+ {
+-	if (perfmon && refcount_dec_and_test(&perfmon->refcnt)) {
+-		mutex_destroy(&perfmon->lock);
++	if (perfmon && refcount_dec_and_test(&perfmon->refcnt))
+ 		kfree(perfmon);
+-	}
+ }
+ 
+-void v3d_perfmon_start(struct v3d_dev *v3d, struct v3d_perfmon *perfmon)
++static void v3d_perfmon_hw_start(struct v3d_dev *v3d, struct v3d_perfmon *perfmon)
+ {
++	u8 ncounters = perfmon->ncounters;
++	u32 mask = GENMASK(ncounters - 1, 0);
+ 	unsigned int i;
+-	u32 mask;
+-	u8 ncounters;
+-
+-	if (WARN_ON_ONCE(!perfmon || v3d->active_perfmon))
+-		return;
+-
+-	if (!pm_runtime_get_if_active(v3d->drm.dev))
+-		return;
+-
+-	ncounters = perfmon->ncounters;
+-	mask = GENMASK(ncounters - 1, 0);
+ 
+ 	for (i = 0; i < ncounters; i++) {
+ 		u32 source = i / 4;
+@@ -261,39 +251,105 @@
+ 	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_EN, mask);
+ 	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_CLR, mask);
+ 	V3D_CORE_WRITE(0, V3D_PCTR_0_OVERFLOW, mask);
++}
+ 
+-	v3d->active_perfmon = perfmon;
++static void v3d_perfmon_hw_capture(struct v3d_dev *v3d, struct v3d_perfmon *perfmon)
++{
++	u32 mask = GENMASK(perfmon->ncounters - 1, 0);
+ 
+-	v3d_pm_runtime_put(v3d);
++	for (int i = 0; i < perfmon->ncounters; i++)
++		perfmon->values[i] += V3D_CORE_READ(0, V3D_PCTR_0_PCTRX(i));
++
++	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_CLR, mask);
+ }
+ 
+-void v3d_perfmon_stop(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
+-		      bool capture)
++static void v3d_perfmon_hw_stop(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
++				bool capture)
+ {
+-	unsigned int i;
++	if (capture)
++		v3d_perfmon_hw_capture(v3d, perfmon);
++
++	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_EN, 0);
++}
++
++void v3d_perfmon_start(struct v3d_dev *v3d, struct v3d_perfmon *perfmon)
++{
++	guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
+ 
+-	if (!perfmon || !v3d->active_perfmon)
++	if (!perfmon || v3d->global_perfmon)
+ 		return;
+ 
+-	mutex_lock(&perfmon->lock);
+-	if (perfmon != v3d->active_perfmon)
+-		goto out;
++
++	if (perfmon == v3d->perfmon_state.active)
++		return;
++
++	v3d_perfmon_stop_locked(v3d, v3d->perfmon_state.active, true);
+ 
+ 	if (!pm_runtime_get_if_active(v3d->drm.dev))
+-		goto out_clear;
++		return;
+ 
+-	if (capture)
+-		for (i = 0; i < perfmon->ncounters; i++)
+-			perfmon->values[i] += V3D_CORE_READ(0, V3D_PCTR_0_PCTRX(i));
++	v3d_perfmon_hw_start(v3d, perfmon);
+ 
+-	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_EN, 0);
++	v3d_perfmon_get(perfmon);
++	v3d->perfmon_state.active = perfmon;
+ 
+ 	v3d_pm_runtime_put(v3d);
++}
++
++static void v3d_perfmon_capture_locked(struct v3d_dev *v3d,
++				       struct v3d_perfmon *perfmon)
++{
++	lockdep_assert_held(&v3d->perfmon_state.lock);
++
++	if (!perfmon || perfmon != v3d->perfmon_state.active)
++		return;
++
++	if (!pm_runtime_get_if_active(v3d->drm.dev))
++		return;
++
++	v3d_perfmon_hw_capture(v3d, perfmon);
++	v3d_pm_runtime_put(v3d);
++}
++
++void v3d_perfmon_stop_locked(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
++			     bool capture)
++{
++	lockdep_assert_held(&v3d->perfmon_state.lock);
++
++	if (!perfmon || perfmon != v3d->perfmon_state.active)
++		return;
++
++	v3d->perfmon_state.active = NULL;
++
+ 
+-out_clear:
+-	v3d->active_perfmon = NULL;
+-out:
+-	mutex_unlock(&perfmon->lock);
++	if (pm_runtime_get_if_active(v3d->drm.dev)) {
++		v3d_perfmon_hw_stop(v3d, perfmon, capture);
++		v3d_pm_runtime_put(v3d);
++	}
++
++
++	v3d_perfmon_put(perfmon);
++}
++
++void v3d_perfmon_stop(struct v3d_dev *v3d, struct v3d_perfmon *perfmon,
++		      bool capture)
++{
++	if (!perfmon)
++		return;
++
++	guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
++	v3d_perfmon_stop_locked(v3d, perfmon, capture);
++}
++
++void
++v3d_perfmon_resume(struct v3d_dev *v3d)
++{
++	guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
++
++	if (!v3d->perfmon_state.active)
++		return;
++
++	v3d_perfmon_hw_start(v3d, v3d->perfmon_state.active);
+ }
+ 
+ struct v3d_perfmon *v3d_perfmon_find(struct v3d_file_priv *v3d_priv, int id)
+@@ -314,19 +370,29 @@
+ 	idr_init_base(&v3d_priv->perfmon.idr, 1);
+ }
+ 
+-static int v3d_perfmon_idr_del(int id, void *elem, void *data)
++static void v3d_perfmon_delete(struct v3d_dev *v3d,
++			       struct v3d_perfmon *perfmon)
+ {
+-	struct v3d_perfmon *perfmon = elem;
+-	struct v3d_dev *v3d = (struct v3d_dev *)data;
+-
+ 	/* If the active perfmon is being destroyed, stop it first */
+-	if (perfmon == v3d->active_perfmon)
+-		v3d_perfmon_stop(v3d, perfmon, false);
++	scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock) {
++		v3d_perfmon_stop_locked(v3d, perfmon, false);
++
+ 
+-	/* If the global perfmon is being destroyed, set it to NULL */
+-	cmpxchg(&v3d->global_perfmon, perfmon, NULL);
++		if (v3d->global_perfmon == perfmon) {
++			v3d_perfmon_put(v3d->global_perfmon);
++			v3d->global_perfmon = NULL;
++		}
++	}
+ 
+ 	v3d_perfmon_put(perfmon);
++}
++
++static int v3d_perfmon_idr_del(int id, void *elem, void *data)
++{
++	struct v3d_perfmon *perfmon = elem;
++	struct v3d_dev *v3d = (struct v3d_dev *)data;
++
++	v3d_perfmon_delete(v3d, perfmon);
+ 
+ 	return 0;
+ }
+@@ -374,7 +440,6 @@
+ 	perfmon->ncounters = req->ncounters;
+ 
+ 	refcount_set(&perfmon->refcnt, 1);
+-	mutex_init(&perfmon->lock);
+ 
+ 	mutex_lock(&v3d_priv->perfmon.lock);
+ 	ret = idr_alloc(&v3d_priv->perfmon.idr, perfmon, V3D_PERFMONID_MIN,
+@@ -382,7 +447,6 @@
+ 	mutex_unlock(&v3d_priv->perfmon.lock);
+ 
+ 	if (ret < 0) {
+-		mutex_destroy(&perfmon->lock);
+ 		kfree(perfmon);
+ 		return ret;
+ 	}
+@@ -407,14 +471,7 @@
+ 	if (!perfmon)
+ 		return -EINVAL;
+ 
+-	/* If the active perfmon is being destroyed, stop it first */
+-	if (perfmon == v3d->active_perfmon)
+-		v3d_perfmon_stop(v3d, perfmon, false);
+-
+-	/* If the global perfmon is being destroyed, set it to NULL */
+-	cmpxchg(&v3d->global_perfmon, perfmon, NULL);
+-
+-	v3d_perfmon_put(perfmon);
++	v3d_perfmon_delete(v3d, perfmon);
+ 
+ 	return 0;
+ }
+@@ -425,7 +482,9 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(dev);
+ 	struct v3d_file_priv *v3d_priv = file_priv->driver_priv;
+ 	struct drm_v3d_perfmon_get_values *req = data;
++	u64 values[DRM_V3D_MAX_PERF_COUNTERS];
+ 	struct v3d_perfmon *perfmon;
++	size_t size;
+ 	int ret = 0;
+ 
+ 	if (req->pad != 0)
+@@ -435,10 +494,14 @@
+ 	if (!perfmon)
+ 		return -EINVAL;
+ 
+-	v3d_perfmon_stop(v3d, perfmon, true);
++	size = perfmon->ncounters * sizeof(u64);
+ 
+-	if (copy_to_user(u64_to_user_ptr(req->values_ptr), perfmon->values,
+-			 perfmon->ncounters * sizeof(u64)))
++	scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock) {
++		v3d_perfmon_capture_locked(v3d, perfmon);
++		memcpy(values, perfmon->values, size);
++	}
++
++	if (copy_to_user(u64_to_user_ptr(req->values_ptr), values, size))
+ 		ret = -EFAULT;
+ 
+ 	v3d_perfmon_put(perfmon);
+@@ -485,22 +548,52 @@
+ 	if (req->flags & ~DRM_V3D_PERFMON_CLEAR_GLOBAL)
+ 		return -EINVAL;
+ 
+-	perfmon = v3d_perfmon_find(v3d_priv, req->id);
++
++	guard(mutex)(&v3d_priv->perfmon.lock);
++
++	perfmon = idr_find(&v3d_priv->perfmon.idr, req->id);
+ 	if (!perfmon)
+ 		return -EINVAL;
++	v3d_perfmon_get(perfmon);
+ 
+ 	/* If the request is to clear the global performance monitor */
+ 	if (req->flags & DRM_V3D_PERFMON_CLEAR_GLOBAL) {
+-		if (!v3d->global_perfmon)
+-			return -EINVAL;
++		struct v3d_perfmon *old;
+ 
+-		xchg(&v3d->global_perfmon, NULL);
++
++		v3d_perfmon_put(perfmon);
++
++		scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock) {
++			old = v3d->global_perfmon;
++			if (!old)
++				return -EINVAL;
++
++			v3d_perfmon_stop_locked(v3d, old, true);
++			v3d->global_perfmon = NULL;
++		}
++
++		v3d_perfmon_put(old);
+ 
+ 		return 0;
+ 	}
+ 
+-	if (cmpxchg(&v3d->global_perfmon, NULL, perfmon))
+-		return -EBUSY;
++	scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock) {
++		if (v3d->perfmon_state.active || v3d->global_perfmon) {
++			v3d_perfmon_put(perfmon);
++			return -EBUSY;
++		}
++
++		v3d->global_perfmon = perfmon;
++
++		v3d_perfmon_get(perfmon);
++		v3d->perfmon_state.active = perfmon;
++
++
++		if (pm_runtime_get_if_active(v3d->drm.dev)) {
++			v3d_perfmon_hw_start(v3d, perfmon);
++			v3d_pm_runtime_put(v3d);
++		}
++	}
+ 
+ 	return 0;
+ }
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2018 Broadcom */
+ /* Modified 2026-11-28: Propagate imported CPU-buffer mapping failures (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -85,6 +86,10 @@
+ 			drm_syncobj_put(query_info->queries[i].syncobj);
+ 
+ 		kvfree(query_info->queries);
++
++
++		query_info->queries = NULL;
++		query_info->count = 0;
+ 	}
+ }
+ 
+@@ -101,39 +106,11 @@
+ 		}
+ 
+ 		kvfree(query_info->queries);
+-	}
+-}
+-
+-static void
+-v3d_cpu_job_free(struct drm_sched_job *sched_job)
+-{
+-	struct v3d_cpu_job *job = to_cpu_job(sched_job);
+-
+-	v3d_timestamp_query_info_free(&job->timestamp_query,
+-				      job->timestamp_query.count);
+-
+-	v3d_performance_query_info_free(&job->performance_query,
+-					job->performance_query.count);
+-
+-	v3d_job_cleanup(&job->base);
+-}
+-
+-static void
+-v3d_switch_perfmon(struct v3d_dev *v3d, struct v3d_job *job)
+-{
+-	struct v3d_perfmon *perfmon = v3d->global_perfmon;
+ 
+-	if (!perfmon)
+-		perfmon = job->perfmon;
+ 
+-	if (perfmon == v3d->active_perfmon)
+-		return;
+-
+-	if (perfmon != v3d->active_perfmon)
+-		v3d_perfmon_stop(v3d, v3d->active_perfmon, true);
+-
+-	if (perfmon && v3d->active_perfmon != perfmon)
+-		v3d_perfmon_start(v3d, perfmon);
++		query_info->queries = NULL;
++		query_info->count = 0;
++	}
+ }
+ 
+ static void
+@@ -264,7 +241,7 @@
+ 			    job->start, job->end);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_BIN);
+-	v3d_switch_perfmon(v3d, &job->base);
++	v3d_perfmon_start(v3d, job->base.perfmon);
+ 
+ 	/* Set the current and end address of the control list.
+ 	 * Writing the end register is what starts the job.
+@@ -318,7 +295,7 @@
+ 			    job->start, job->end);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_RENDER);
+-	v3d_switch_perfmon(v3d, &job->base);
++	v3d_perfmon_start(v3d, job->base.perfmon);
+ 
+ 	/* XXX: Set the QCFG */
+ 
+@@ -392,6 +369,12 @@
+ 		return NULL;
+ 	}
+ 
++
++	if (!V3D_GET_FIELD(job->args.cfg[0], V3D_CSD_QUEUED_CFG0_NUM_WGS_X) ||
++	    !V3D_GET_FIELD(job->args.cfg[1], V3D_CSD_QUEUED_CFG1_NUM_WGS_Y) ||
++	    !V3D_GET_FIELD(job->args.cfg[2], V3D_CSD_QUEUED_CFG2_NUM_WGS_Z))
++		return NULL;
++
+ 	v3d->queue[V3D_CSD].active_job = &job->base;
+ 
+ 	v3d_invalidate_caches(v3d);
+@@ -407,7 +390,7 @@
+ 	trace_v3d_submit_csd(dev, to_v3d_fence(fence)->seqno);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_CSD);
+-	v3d_switch_perfmon(v3d, &job->base);
++	v3d_perfmon_start(v3d, job->base.perfmon);
+ 
+ 	csd_cfg0_reg = V3D_CSD_QUEUED_CFG0(v3d->ver);
+ 	for (i = 1; i <= 6; i++)
+@@ -448,7 +431,7 @@
+ 	struct v3d_bo *indirect = to_v3d_bo(indirect_csd->indirect);
+ 	struct drm_v3d_submit_csd *args = &indirect_csd->job->args;
+ 	struct v3d_dev *v3d = job->base.v3d;
+-	u32 num_batches, *wg_counts;
++	u32 num_batches, num_wgs, *wg_counts, counts[3];
+ 
+ 	if (!v3d_cpu_job_map(job, bo))
+ 		return;
+@@ -459,15 +442,29 @@
+ 
+ 	wg_counts = (uint32_t *)(bo->vaddr + indirect_csd->offset);
+ 
+-	if (wg_counts[0] == 0 || wg_counts[1] == 0 || wg_counts[2] == 0)
+-		return;
+ 
+-	args->cfg[0] = wg_counts[0] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
+-	args->cfg[1] = wg_counts[1] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
+-	args->cfg[2] = wg_counts[2] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	for (int i = 0; i < 3; i++)
++		counts[i] = READ_ONCE(wg_counts[i]);
+ 
+-	num_batches = DIV_ROUND_UP(indirect_csd->wg_size, 16) *
+-		      (wg_counts[0] * wg_counts[1] * wg_counts[2]);
++	if (counts[0] > U16_MAX || counts[1] > U16_MAX || counts[2] > U16_MAX ||
++	    check_mul_overflow(counts[0], counts[1], &num_wgs) ||
++	    check_mul_overflow(num_wgs, counts[2], &num_wgs) ||
++	    check_mul_overflow(num_wgs, DIV_ROUND_UP(indirect_csd->wg_size, 16),
++			       &num_batches)) {
++		DRM_DEBUG("Indirect CSD of %u x %u x %u workgroups skipped.\n",
++			  counts[0], counts[1], counts[2]);
++		args->cfg[0] = 0;
++		args->cfg[1] = 0;
++		args->cfg[2] = 0;
++		goto unmap_bo;
++	}
++
++	args->cfg[0] = counts[0] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	args->cfg[1] = counts[1] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	args->cfg[2] = counts[2] << V3D_CSD_CFG012_WG_COUNT_SHIFT;
++
++	if (counts[0] == 0 || counts[1] == 0 || counts[2] == 0)
++		goto unmap_bo;
+ 
+ 	/* V3D 7.1.6 and later don't subtract 1 from the number of batches */
+ 	if (v3d->ver < 71 || (v3d->ver == 71 && v3d->rev < 6))
+@@ -481,10 +478,11 @@
+ 		/* 0xffffffff indicates that the uniform rewrite is not needed */
+ 		if (indirect_csd->wg_uniform_offsets[i] != 0xffffffff) {
+ 			u32 uniform_idx = indirect_csd->wg_uniform_offsets[i];
+-			((uint32_t *)indirect->vaddr)[uniform_idx] = wg_counts[i];
++			((uint32_t *)indirect->vaddr)[uniform_idx] = counts[i];
+ 		}
+ 	}
+ 
++unmap_bo:
+ 	v3d_put_bo_vaddr(indirect);
+ 	v3d_put_bo_vaddr(bo);
+ }
+@@ -715,6 +713,9 @@
+ 	struct v3d_cpu_job *job = to_cpu_job(sched_job);
+ 	struct v3d_dev *v3d = job->base.v3d;
+ 
++	if (unlikely(job->base.base.s_fence->finished.error))
++		return NULL;
++
+ 	if (job->job_type >= ARRAY_SIZE(cpu_job_function)) {
+ 		DRM_DEBUG_DRIVER("Unknown CPU job: %d\n", job->job_type);
+ 		return NULL;
+@@ -738,6 +739,9 @@
+ 	struct v3d_job *job = to_v3d_job(sched_job);
+ 	struct v3d_dev *v3d = job->v3d;
+ 
++	if (unlikely(job->base.s_fence->finished.error))
++		return NULL;
++
+ 	v3d_job_start_stats(job, V3D_CACHE_CLEAN);
+ 
+ 	v3d_clean_caches(v3d);
+@@ -766,6 +770,8 @@
+ 	if (sched_job)
+ 		drm_sched_increase_karma(sched_job);
+ 
++	v3d_perfmon_stop(v3d, job->perfmon, false);
++
+ 	/* get the GPU back into the init state */
+ 	v3d_reset(v3d);
+ 
+@@ -887,7 +893,7 @@
+ 
+ static const struct drm_sched_backend_ops v3d_cpu_sched_ops = {
+ 	.run_job = v3d_cpu_job_run,
+-	.free_job = v3d_cpu_job_free
++	.free_job = v3d_sched_job_free
+ };
+ 
+ static int
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -4,6 +4,9 @@
+  * Copyright (C) 2023 Raspberry Pi
+  */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++
++#include <linux/overflow.h>
+ 
+ #include <drm/drm_syncobj.h>
+ 
+@@ -126,6 +129,24 @@
+ 	v3d_job_free(ref);
+ }
+ 
++static void
++v3d_cpu_job_free(struct kref *ref)
++{
++	struct v3d_cpu_job *job = container_of(ref, struct v3d_cpu_job,
++					       base.refcount);
++
++	v3d_timestamp_query_info_free(&job->timestamp_query,
++				      job->timestamp_query.count);
++
++	v3d_performance_query_info_free(&job->performance_query,
++					job->performance_query.count);
++
++	if (job->indirect_csd.indirect)
++		drm_gem_object_put(job->indirect_csd.indirect);
++
++	v3d_job_free(ref);
++}
++
+ void v3d_job_cleanup(struct v3d_job *job)
+ {
+ 	if (!job)
+@@ -163,16 +184,54 @@
+ }
+ 
+ static int
++v3d_job_add_syncobjs(struct v3d_job *job, struct drm_file *file_priv,
++		     u32 in_sync, struct v3d_submit_ext *se)
++{
++	bool has_multisync = se && (se->flags & DRM_V3D_EXT_ID_MULTI_SYNC);
++	int ret = 0;
++
++	if (!has_multisync) {
++		ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv,
++							   in_sync, 0);
++		// TODO: Investigate why this was filtered out for the IOCTL.
++		if (ret && ret != -ENOENT)
++			return ret;
++		return 0;
++	}
++
++	if (se->in_sync_count && se->wait_stage == job->queue) {
++		struct drm_v3d_sem __user *handle = u64_to_user_ptr(se->in_syncs);
++
++		for (int i = 0; i < se->in_sync_count; i++) {
++			struct drm_v3d_sem in;
++
++			if (copy_from_user(&in, handle++, sizeof(in))) {
++				DRM_DEBUG("Failed to copy wait dep handle.\n");
++				return -EFAULT;
++			}
++
++			ret = drm_sched_job_add_syncobj_dependency(&job->base,
++								   file_priv, in.handle, 0);
++			// TODO: Investigate why this was filtered out for the IOCTL.
++			if (ret && ret != -ENOENT)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int
+ v3d_job_init(struct v3d_dev *v3d, struct drm_file *file_priv,
+ 	     struct v3d_job *job, void (*free)(struct kref *ref),
+ 	     u32 in_sync, struct v3d_submit_ext *se, enum v3d_queue queue)
+ {
+ 	struct v3d_file_priv *v3d_priv = file_priv->driver_priv;
+-	bool has_multisync = se && (se->flags & DRM_V3D_EXT_ID_MULTI_SYNC);
+-	int ret, i;
++	int ret;
+ 
+ 	job->v3d = v3d;
+ 	job->free = free;
++	job->queue = queue;
+ 	job->file_priv = v3d_priv;
+ 
+ 	ret = drm_sched_job_init(&job->base, &v3d_priv->sched_entity[queue],
+@@ -180,32 +239,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (has_multisync) {
+-		if (se->in_sync_count && se->wait_stage == queue) {
+-			struct drm_v3d_sem __user *handle = u64_to_user_ptr(se->in_syncs);
+-
+-			for (i = 0; i < se->in_sync_count; i++) {
+-				struct drm_v3d_sem in;
+-
+-				if (copy_from_user(&in, handle++, sizeof(in))) {
+-					ret = -EFAULT;
+-					DRM_DEBUG("Failed to copy wait dep handle.\n");
+-					goto fail_job_init;
+-				}
+-				ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv, in.handle, 0);
+-
+-				// TODO: Investigate why this was filtered out for the IOCTL.
+-				if (ret && ret != -ENOENT)
+-					goto fail_job_init;
+-			}
+-		}
+-	} else {
+-		ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv, in_sync, 0);
+-
+-		// TODO: Investigate why this was filtered out for the IOCTL.
+-		if (ret && ret != -ENOENT)
+-			goto fail_job_init;
+-	}
++	ret = v3d_job_add_syncobjs(job, file_priv, in_sync, se);
++	if (ret)
++		goto fail_job_init;
+ 
+ 	/* CPU jobs don't require hardware resources */
+ 	if (queue != V3D_CPU) {
+@@ -226,17 +262,37 @@
+ 	return ret;
+ }
+ 
+-static void
+-v3d_push_job(struct v3d_job *job)
++
++static int
++v3d_push_jobs(struct v3d_job **jobs, unsigned int count)
+ {
+-	drm_sched_job_arm(&job->base);
++	unsigned int i;
++	int ret = 0;
++
++	for (i = 0; i < count; i++) {
++		struct v3d_job *job = jobs[i];
++
++		drm_sched_job_arm(&job->base);
+ 
+-	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
++		job->done_fence = dma_fence_get(&job->base.s_fence->finished);
++
++		/* put by scheduler job completion */
++		kref_get(&job->refcount);
++	}
+ 
+-	/* put by scheduler job completion */
+-	kref_get(&job->refcount);
++	for (i = 1; i < count && !ret; i++)
++		ret = drm_sched_job_add_dependency(&jobs[i]->base,
++						   dma_fence_get(jobs[i - 1]->done_fence));
+ 
+-	drm_sched_entity_push_job(&job->base);
++	for (i = 0; i < count; i++) {
++
++		if (ret)
++			dma_fence_set_error(&jobs[i]->base.s_fence->finished, ret);
++
++		drm_sched_entity_push_job(&jobs[i]->base);
++	}
++
++	return ret;
+ }
+ 
+ static void
+@@ -287,8 +343,7 @@
+ 			   struct drm_v3d_submit_csd *args,
+ 			   struct v3d_csd_job **job,
+ 			   struct v3d_job **clean_job,
+-			   struct v3d_submit_ext *se,
+-			   struct ww_acquire_ctx *acquire_ctx)
++			   struct v3d_submit_ext *se)
+ {
+ 	int ret;
+ 
+@@ -316,12 +371,36 @@
+ 
+ 	(*job)->args = *args;
+ 
+-	ret = v3d_lookup_bos(&v3d->drm, file_priv, *clean_job,
+-			     args->bo_handles, args->bo_handle_count);
+-	if (ret)
+-		return ret;
++	return v3d_lookup_bos(&v3d->drm, file_priv, *clean_job,
++			      args->bo_handles, args->bo_handle_count);
++}
++
++
++static int
++v3d_job_add_bo(struct v3d_job *job, struct drm_gem_object *obj)
++{
++	struct drm_gem_object **bo;
++	u32 i;
++
++	for (i = 0; i < job->bo_count; i++) {
++		if (job->bo[i] == obj)
++			return 0;
++	}
++
++	bo = kvmalloc_array(job->bo_count + 1, sizeof(*bo), GFP_KERNEL);
++	if (!bo)
++		return -ENOMEM;
++
++	for (i = 0; i < job->bo_count; i++)
++		bo[i] = job->bo[i];
++	bo[job->bo_count] = obj;
++	drm_gem_object_get(obj);
++
++	kvfree(job->bo);
++	job->bo = bo;
++	job->bo_count++;
+ 
+-	return v3d_lock_bo_reservations(*clean_job, acquire_ctx);
++	return 0;
+ }
+ 
+ static void
+@@ -425,6 +504,14 @@
+ 	return 0;
+ }
+ 
++
++static bool
++v3d_has_global_perfmon(struct v3d_dev *v3d)
++{
++	guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
++	return v3d->global_perfmon != NULL;
++}
++
+ /* Get data for the indirect CSD job submission. */
+ static int
+ v3d_get_cpu_indirect_csd_params(struct drm_file *file_priv,
+@@ -454,17 +541,25 @@
+ 		return -EINVAL;
+ 	}
+ 
++
++	if (!indirect_csd.wg_size || indirect_csd.wg_size > 256) {
++		DRM_DEBUG("Indirect CSD with a workgroup size of %u.\n",
++			  indirect_csd.wg_size);
++		return -EINVAL;
++	}
++
+ 	job->job_type = V3D_CPU_JOB_TYPE_INDIRECT_CSD;
++	info->args = indirect_csd.submit;
+ 	info->offset = indirect_csd.offset;
+ 	info->wg_size = indirect_csd.wg_size;
+ 	memcpy(&info->wg_uniform_offsets, &indirect_csd.wg_uniform_offsets,
+ 	       sizeof(indirect_csd.wg_uniform_offsets));
+ 
+ 	info->indirect = drm_gem_object_lookup(file_priv, indirect_csd.indirect);
++	if (!info->indirect)
++		return -ENOENT;
+ 
+-	return v3d_setup_csd_jobs_and_bos(file_priv, v3d, &indirect_csd.submit,
+-					  &info->job, &info->clean_job,
+-					  NULL, &info->acquire_ctx);
++	return 0;
+ }
+ 
+ /* Get data for the query timestamp job submission. */
+@@ -919,6 +1014,8 @@
+ 	struct v3d_render_job *render = NULL;
+ 	struct v3d_job *clean_job = NULL;
+ 	struct v3d_job *last_job;
++	struct v3d_job *jobs[3];
++	unsigned int njobs = 0;
+ 	struct ww_acquire_ctx acquire_ctx;
+ 	int ret = 0;
+ 
+@@ -938,6 +1035,8 @@
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+ 			DRM_DEBUG("Failed to get extensions.\n");
++
++			v3d_put_multisync_post_deps(&se);
+ 			return ret;
+ 		}
+ 	}
+@@ -1004,7 +1103,7 @@
+ 		goto fail;
+ 
+ 	if (args->perfmon_id) {
+-		if (v3d->global_perfmon) {
++		if (v3d_has_global_perfmon(v3d)) {
+ 			ret = -EAGAIN;
+ 			goto fail_perfmon;
+ 		}
+@@ -1022,29 +1121,21 @@
+ 	if (bin) {
+ 		bin->base.perfmon = render->base.perfmon;
+ 		v3d_perfmon_get(bin->base.perfmon);
+-		v3d_push_job(&bin->base);
+-
+-		ret = drm_sched_job_add_dependency(&render->base.base,
+-						   dma_fence_get(bin->base.done_fence));
+-		if (ret)
+-			goto fail_unreserve;
++		jobs[njobs++] = &bin->base;
+ 	}
+ 
+-	v3d_push_job(&render->base);
++	jobs[njobs++] = &render->base;
+ 
+ 	if (clean_job) {
+-		struct dma_fence *render_fence =
+-			dma_fence_get(render->base.done_fence);
+-		ret = drm_sched_job_add_dependency(&clean_job->base,
+-						   render_fence);
+-		if (ret)
+-			goto fail_unreserve;
+ 		clean_job->perfmon = render->base.perfmon;
+ 		v3d_perfmon_get(clean_job->perfmon);
+-		v3d_push_job(clean_job);
++		jobs[njobs++] = clean_job;
+ 	}
+ 
++	ret = v3d_push_jobs(jobs, njobs);
+ 	mutex_unlock(&v3d->sched_lock);
++	if (ret)
++		goto fail_pushed;
+ 
+ 	v3d_attach_fences_and_unlock_reservation(file_priv,
+ 						 last_job,
+@@ -1059,8 +1150,17 @@
+ 
+ 	return 0;
+ 
+-fail_unreserve:
+-	mutex_unlock(&v3d->sched_lock);
++fail_pushed:
++
++	drm_gem_unlock_reservations(last_job->bo,
++				    last_job->bo_count, &acquire_ctx);
++	v3d_job_put(&bin->base);
++	v3d_job_put(&render->base);
++	v3d_job_put(clean_job);
++	v3d_put_multisync_post_deps(&se);
++
++	return ret;
++
+ fail_perfmon:
+ 	drm_gem_unlock_reservations(last_job->bo,
+ 				    last_job->bo_count, &acquire_ctx);
+@@ -1090,6 +1190,7 @@
+ 	struct drm_v3d_submit_tfu *args = data;
+ 	struct v3d_submit_ext se = {0};
+ 	struct v3d_tfu_job *job = NULL;
++	struct v3d_job *last_job;
+ 	struct ww_acquire_ctx acquire_ctx;
+ 	int ret = 0;
+ 
+@@ -1104,6 +1205,8 @@
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+ 			DRM_DEBUG("Failed to get extensions.\n");
++
++			v3d_put_multisync_post_deps(&se);
+ 			return ret;
+ 		}
+ 	}
+@@ -1152,7 +1255,9 @@
+ 		goto fail;
+ 
+ 	mutex_lock(&v3d->sched_lock);
+-	v3d_push_job(&job->base);
++
++	last_job = &job->base;
++	v3d_push_jobs(&last_job, 1);
+ 	mutex_unlock(&v3d->sched_lock);
+ 
+ 	v3d_attach_fences_and_unlock_reservation(file_priv,
+@@ -1191,6 +1296,7 @@
+ 	struct v3d_submit_ext se = {0};
+ 	struct v3d_csd_job *job = NULL;
+ 	struct v3d_job *clean_job = NULL;
++	struct v3d_job *jobs[2];
+ 	struct ww_acquire_ctx acquire_ctx;
+ 	int ret;
+ 
+@@ -1213,18 +1319,23 @@
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+ 			DRM_DEBUG("Failed to get extensions.\n");
++
++			v3d_put_multisync_post_deps(&se);
+ 			return ret;
+ 		}
+ 	}
+ 
+ 	ret = v3d_setup_csd_jobs_and_bos(file_priv, v3d, args,
+-					 &job, &clean_job, &se,
+-					 &acquire_ctx);
++					 &job, &clean_job, &se);
++	if (ret)
++		goto fail;
++
++	ret = v3d_lock_bo_reservations(clean_job, &acquire_ctx);
+ 	if (ret)
+ 		goto fail;
+ 
+ 	if (args->perfmon_id) {
+-		if (v3d->global_perfmon) {
++		if (v3d_has_global_perfmon(v3d)) {
+ 			ret = -EAGAIN;
+ 			goto fail_perfmon;
+ 		}
+@@ -1238,15 +1349,12 @@
+ 	}
+ 
+ 	mutex_lock(&v3d->sched_lock);
+-	v3d_push_job(&job->base);
+-
+-	ret = drm_sched_job_add_dependency(&clean_job->base,
+-					   dma_fence_get(job->base.done_fence));
+-	if (ret)
+-		goto fail_unreserve;
+-
+-	v3d_push_job(clean_job);
++	jobs[0] = &job->base;
++	jobs[1] = clean_job;
++	ret = v3d_push_jobs(jobs, 2);
+ 	mutex_unlock(&v3d->sched_lock);
++	if (ret)
++		goto fail_pushed;
+ 
+ 	v3d_attach_fences_and_unlock_reservation(file_priv,
+ 						 clean_job,
+@@ -1260,8 +1368,16 @@
+ 
+ 	return 0;
+ 
+-fail_unreserve:
+-	mutex_unlock(&v3d->sched_lock);
++fail_pushed:
++
++	drm_gem_unlock_reservations(clean_job->bo, clean_job->bo_count,
++				    &acquire_ctx);
++	v3d_job_put(&job->base);
++	v3d_job_put(clean_job);
++	v3d_put_multisync_post_deps(&se);
++
++	return ret;
++
+ fail_perfmon:
+ 	drm_gem_unlock_reservations(clean_job->bo, clean_job->bo_count,
+ 				    &acquire_ctx);
+@@ -1282,6 +1398,150 @@
+ 	[V3D_CPU_JOB_TYPE_COPY_PERFORMANCE_QUERY] = 1,
+ };
+ 
++
++static int
++v3d_check_copy_extent(struct drm_device *dev, size_t bo_size,
++		      u32 offset, u32 stride, u32 count, u64 write_size)
++{
++	u64 last;
++
++	if (!count)
++		return 0;
++
++
++	last = write_size + offset;
++	if (check_add_overflow((u64)(count - 1) * stride, last, &last) ||
++	    last > bo_size) {
++		drm_dbg(dev, "CPU job copy buffer exceeds the destination BO.\n");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++
++static int
++v3d_cpu_job_bounds_check(struct v3d_cpu_job *job)
++{
++	struct drm_device *dev = &job->base.v3d->drm;
++	struct v3d_timestamp_query_info *tquery = &job->timestamp_query;
++	struct v3d_copy_query_results_info *copy = &job->copy;
++	u32 elem = copy->do_64bit ? sizeof(u64) : sizeof(u32);
++	struct v3d_bo *dst, *src;
++	u64 slots, write_size;
++	u32 i;
++
++	switch (job->job_type) {
++	case V3D_CPU_JOB_TYPE_TIMESTAMP_QUERY:
++	case V3D_CPU_JOB_TYPE_RESET_TIMESTAMP_QUERY:
++
++		dst = to_v3d_bo(job->base.bo[0]);
++
++		for (i = 0; i < tquery->count; i++) {
++			if ((u64)tquery->queries[i].offset + sizeof(u64) >
++			    dst->base.base.size)
++				goto err_range;
++		}
++		return 0;
++	case V3D_CPU_JOB_TYPE_COPY_TIMESTAMP_QUERY:
++
++		dst = to_v3d_bo(job->base.bo[0]);
++		src = to_v3d_bo(job->base.bo[1]);
++
++		for (i = 0; i < tquery->count; i++) {
++			if ((u64)tquery->queries[i].offset + sizeof(u64) >
++			    src->base.base.size)
++				goto err_range;
++		}
++
++		write_size = (copy->availability_bit ? 2 : 1) * elem;
++		return v3d_check_copy_extent(dev, dst->base.base.size,
++					     copy->offset, copy->stride,
++					     tquery->count, write_size);
++	case V3D_CPU_JOB_TYPE_COPY_PERFORMANCE_QUERY:
++
++		dst = to_v3d_bo(job->base.bo[0]);
++
++		slots = (u64)job->performance_query.nperfmons *
++			DRM_V3D_MAX_PERF_COUNTERS;
++		if (copy->availability_bit)
++			slots = max(slots,
++				    (u64)job->performance_query.ncounters + 1);
++
++		write_size = slots * elem;
++		return v3d_check_copy_extent(dev, dst->base.base.size,
++					     copy->offset, copy->stride,
++					     job->performance_query.count,
++					     write_size);
++	case V3D_CPU_JOB_TYPE_INDIRECT_CSD: {
++		struct v3d_indirect_csd_info *indirect_csd = &job->indirect_csd;
++
++
++		src = to_v3d_bo(job->base.bo[0]);
++		if ((u64)indirect_csd->offset + 3 * sizeof(u32) >
++		    src->base.base.size)
++			goto err_range;
++
++		dst = to_v3d_bo(indirect_csd->indirect);
++		for (i = 0; i < 3; i++) {
++			u32 uidx = indirect_csd->wg_uniform_offsets[i];
++
++
++			if (uidx != 0xffffffff &&
++			    (u64)uidx * sizeof(u32) + sizeof(u32) >
++			    dst->base.base.size)
++				goto err_range;
++		}
++		return 0;
++	}
++	default:
++		return 0;
++	}
++
++err_range:
++	drm_dbg(dev, "CPU job query offset exceeds the BO.\n");
++	return -EINVAL;
++}
++
++
++static int
++v3d_cpu_job_align_check(struct v3d_cpu_job *job)
++{
++	struct drm_device *dev = &job->base.v3d->drm;
++	struct v3d_timestamp_query_info *tquery = &job->timestamp_query;
++	struct v3d_copy_query_results_info *copy = &job->copy;
++	u32 elem = copy->do_64bit ? sizeof(u64) : sizeof(u32);
++	u32 i;
++
++	switch (job->job_type) {
++	case V3D_CPU_JOB_TYPE_TIMESTAMP_QUERY:
++	case V3D_CPU_JOB_TYPE_RESET_TIMESTAMP_QUERY:
++	case V3D_CPU_JOB_TYPE_COPY_TIMESTAMP_QUERY:
++		for (i = 0; i < tquery->count; i++) {
++			if (!IS_ALIGNED(tquery->queries[i].offset, sizeof(u64)))
++				goto err_align;
++		}
++		if (job->job_type != V3D_CPU_JOB_TYPE_COPY_TIMESTAMP_QUERY)
++			return 0;
++		fallthrough;
++	case V3D_CPU_JOB_TYPE_COPY_PERFORMANCE_QUERY:
++		if (!IS_ALIGNED(copy->offset, elem) ||
++		    !IS_ALIGNED(copy->stride, elem))
++			goto err_align;
++		return 0;
++	case V3D_CPU_JOB_TYPE_INDIRECT_CSD:
++		if (!IS_ALIGNED(job->indirect_csd.offset, sizeof(u32)))
++			goto err_align;
++		return 0;
++	default:
++		return 0;
++	}
++
++err_align:
++	drm_dbg(dev, "CPU job query offset or stride is not aligned.\n");
++	return -EINVAL;
++}
++
+ /**
+  * v3d_submit_cpu_ioctl() - Submits a CPU job to the V3D.
+  * @dev: DRM device
+@@ -1298,10 +1558,11 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(dev);
+ 	struct drm_v3d_submit_cpu *args = data;
+ 	struct v3d_submit_ext se = {0};
+-	struct v3d_submit_ext *out_se = NULL;
+ 	struct v3d_cpu_job *cpu_job = NULL;
+ 	struct v3d_csd_job *csd_job = NULL;
+ 	struct v3d_job *clean_job = NULL;
++	struct v3d_job *jobs[3], *last_job;
++	unsigned int njobs = 0;
+ 	struct ww_acquire_ctx acquire_ctx;
+ 	int ret;
+ 
+@@ -1314,6 +1575,14 @@
+ 	if (ret)
+ 		return ret;
+ 
++
++	ret = v3d_job_init(v3d, file_priv, &cpu_job->base,
++			   v3d_cpu_job_free, 0, NULL, V3D_CPU);
++	if (ret) {
++		v3d_job_deallocate((void *)&cpu_job);
++		return ret;
++	}
++
+ 	if (args->flags & DRM_V3D_SUBMIT_EXTENSION) {
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, cpu_job);
+ 		if (ret) {
+@@ -1337,15 +1606,9 @@
+ 
+ 	trace_v3d_submit_cpu_ioctl(&v3d->drm, cpu_job->job_type);
+ 
+-	ret = v3d_job_init(v3d, file_priv, &cpu_job->base,
+-			   v3d_job_free, 0, &se, V3D_CPU);
+-	if (ret) {
+-		v3d_job_deallocate((void *)&cpu_job);
++	ret = v3d_job_add_syncobjs(&cpu_job->base, file_priv, 0, &se);
++	if (ret)
+ 		goto fail;
+-	}
+-
+-	clean_job = cpu_job->indirect_csd.clean_job;
+-	csd_job = cpu_job->indirect_csd.job;
+ 
+ 	if (args->bo_handle_count) {
+ 		ret = v3d_lookup_bos(dev, file_priv, &cpu_job->base,
+@@ -1353,76 +1616,87 @@
+ 		if (ret)
+ 			goto fail;
+ 
+-		ret = v3d_lock_bo_reservations(&cpu_job->base, &acquire_ctx);
++		ret = v3d_cpu_job_bounds_check(cpu_job);
++		if (ret)
++			goto fail;
++
++		ret = v3d_cpu_job_align_check(cpu_job);
+ 		if (ret)
+ 			goto fail;
+ 	}
+ 
+-	mutex_lock(&v3d->sched_lock);
+-	v3d_push_job(&cpu_job->base);
++	jobs[njobs++] = &cpu_job->base;
+ 
+-	switch (cpu_job->job_type) {
+-	case V3D_CPU_JOB_TYPE_INDIRECT_CSD:
+-		ret = drm_sched_job_add_dependency(&csd_job->base.base,
+-						   dma_fence_get(cpu_job->base.done_fence));
+-		if (ret)
+-			goto fail_unreserve;
+ 
+-		v3d_push_job(&csd_job->base);
++	if (cpu_job->job_type == V3D_CPU_JOB_TYPE_INDIRECT_CSD) {
++		ret = v3d_setup_csd_jobs_and_bos(file_priv, v3d,
++						 &cpu_job->indirect_csd.args,
++						 &csd_job, &clean_job, NULL);
++		if (ret)
++			goto fail;
+ 
+-		ret = drm_sched_job_add_dependency(&clean_job->base,
+-						   dma_fence_get(csd_job->base.done_fence));
++		ret = v3d_job_add_bo(clean_job, cpu_job->base.bo[0]);
+ 		if (ret)
+-			goto fail_unreserve;
++			goto fail;
+ 
+-		v3d_push_job(clean_job);
++		cpu_job->indirect_csd.job = csd_job;
++		cpu_job->indirect_csd.clean_job = clean_job;
+ 
+-		break;
+-	default:
+-		break;
++		jobs[njobs++] = &csd_job->base;
++		jobs[njobs++] = clean_job;
+ 	}
+-	mutex_unlock(&v3d->sched_lock);
+ 
+-	out_se = (cpu_job->job_type == V3D_CPU_JOB_TYPE_INDIRECT_CSD) ? NULL : &se;
++	last_job = jobs[njobs - 1];
+ 
+-	v3d_attach_fences_and_unlock_reservation(file_priv,
+-						 &cpu_job->base,
+-						 &acquire_ctx, 0,
+-						 out_se, cpu_job->base.done_fence);
++	ret = v3d_lock_bo_reservations(last_job, &acquire_ctx);
++	if (ret)
++		goto fail;
+ 
+-	switch (cpu_job->job_type) {
+-	case V3D_CPU_JOB_TYPE_INDIRECT_CSD:
+-		v3d_attach_fences_and_unlock_reservation(file_priv,
+-							 clean_job,
+-							 &cpu_job->indirect_csd.acquire_ctx,
+-							 0, &se, clean_job->done_fence);
+-		break;
+-	default:
+-		break;
++
++	if (last_job != &cpu_job->base) {
++		ret = drm_sched_job_add_implicit_dependencies(&cpu_job->base.base,
++							      cpu_job->base.bo[0],
++							      true);
++		if (ret)
++			goto fail_unreserve;
+ 	}
+ 
++	mutex_lock(&v3d->sched_lock);
++	ret = v3d_push_jobs(jobs, njobs);
++	mutex_unlock(&v3d->sched_lock);
++	if (ret)
++		goto fail_pushed;
++
++	v3d_attach_fences_and_unlock_reservation(file_priv,
++						 last_job,
++						 &acquire_ctx, 0,
++						 &se, last_job->done_fence);
++
+ 	v3d_job_put(&cpu_job->base);
+ 	v3d_job_put(&csd_job->base);
+ 	v3d_job_put(clean_job);
+ 
+ 	return 0;
+ 
+-fail_unreserve:
+-	mutex_unlock(&v3d->sched_lock);
++fail_pushed:
+ 
+-	drm_gem_unlock_reservations(cpu_job->base.bo, cpu_job->base.bo_count,
++	drm_gem_unlock_reservations(last_job->bo, last_job->bo_count,
+ 				    &acquire_ctx);
++	v3d_job_put(&cpu_job->base);
++	v3d_job_put(&csd_job->base);
++	v3d_job_put(clean_job);
++	v3d_put_multisync_post_deps(&se);
+ 
+-	drm_gem_unlock_reservations(clean_job->bo, clean_job->bo_count,
+-				    &cpu_job->indirect_csd.acquire_ctx);
++	return ret;
+ 
++fail_unreserve:
++	drm_gem_unlock_reservations(last_job->bo, last_job->bo_count,
++				    &acquire_ctx);
+ fail:
+ 	v3d_job_cleanup((void *)cpu_job);
+ 	v3d_job_cleanup((void *)csd_job);
+ 	v3d_job_cleanup(clean_job);
+ 	v3d_put_multisync_post_deps(&se);
+-	kvfree(cpu_job->timestamp_query.queries);
+-	kvfree(cpu_job->performance_query.queries);
+ 
+ 	return ret;
+ }

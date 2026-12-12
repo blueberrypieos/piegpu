@@ -1,0 +1,155 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4_hdmi: no HDMI audio (ALSA SoC) and no CEC: their code and the
+structures' members that need their headers are compiled only with
+CONFIG_DRM_VC4_HDMI_AUDIO and CONFIG_DRM_VC4_HDMI_CEC, which piedrm does
+not set. vc4_hdmi_audio_init does nothing.
+
+diff -ruN a/drivers/gpu/drm/vc4/vc4_hdmi.c b/drivers/gpu/drm/vc4/vc4_hdmi.c
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -5,6 +5,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-11-25: Compile HDMI audio and CEC code only when those features are enabled (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -51,13 +52,17 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/rational.h>
+ #include <linux/reset.h>
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ #include <sound/dmaengine_pcm.h>
+ #include <sound/hdmi-codec.h>
+ #include <sound/jack.h>
+ #include <sound/pcm_drm_eld.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
++#endif
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ #include "media/cec.h"
++#endif
+ #include "vc4_drv.h"
+ #include "vc4_hdmi.h"
+ #include "vc4_hdmi_regs.h"
+@@ -388,12 +393,16 @@
+ 	drm_atomic_helper_connector_hdmi_hotplug(connector, status);
+ 
+ 	if (status == connector_status_disconnected) {
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ 		cec_phys_addr_invalidate(vc4_hdmi->cec_adap);
++#endif
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ 	cec_s_phys_addr(vc4_hdmi->cec_adap,
+ 			connector->display_info.source_physical_address, false);
++#endif
+ 
+ 	if (status != connector_status_connected)
+ 		return;
+@@ -548,7 +557,9 @@
+ };
+ 
+ static const struct drm_connector_hdmi_funcs vc4_hdmi_hdmi_connector_funcs;
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ static const struct drm_connector_hdmi_audio_funcs vc4_hdmi_audio_funcs;
++#endif
+ 
+ static int vc4_hdmi_connector_init(struct drm_device *dev,
+ 				   struct vc4_hdmi *vc4_hdmi)
+@@ -574,11 +585,13 @@
+ 	if (ret)
+ 		return ret;
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	ret = drm_connector_hdmi_audio_init(connector, dev->dev,
+ 					    &vc4_hdmi_audio_funcs,
+ 					    8, 0, false, -1);
+ 	if (ret)
+ 		return ret;
++#endif
+ 
+ 	drm_connector_helper_add(connector, &vc4_hdmi_connector_helper_funcs);
+ 
+@@ -1835,6 +1848,7 @@
+ 	return !!(hotplug & VC4_HDMI_HOTPLUG_CONNECTED);
+ }
+ 
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ /* HDMI audio codec callbacks */
+ static void vc4_hdmi_audio_set_mai_clock(struct vc4_hdmi *vc4_hdmi,
+ 					 unsigned int samplerate)
+@@ -2370,6 +2384,12 @@
+ 	return ret;
+ 
+ }
++#else
++static int vc4_hdmi_audio_init(struct vc4_hdmi *vc4_hdmi)
++{
++	return 0;
++}
++#endif
+ 
+ static irqreturn_t vc4_hdmi_hpd_irq_thread(int irq, void *priv)
+ {
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.h
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.h
+@@ -1,11 +1,18 @@
++/* Modified 2026-11-25: Declare the audio and CEC members only when those features are enabled (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_HDMI_H_
+ #define _VC4_HDMI_H_
+ 
+ #include <drm/drm_connector.h>
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ #include <media/cec.h>
++#endif
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ #include <sound/dmaengine_pcm.h>
+ #include <sound/hdmi-codec.h>
+ #include <sound/soc.h>
++#else
++#include <linux/platform_device.h>
++#endif
+ 
+ #include "vc4_drv.h"
+ 
+@@ -103,12 +110,14 @@
+ 
+ /* HDMI audio information */
+ struct vc4_hdmi_audio {
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	struct snd_soc_card card;
+ 	struct snd_soc_dai_link link;
+ 	struct snd_soc_dai_link_component cpu;
+ 	struct snd_soc_dai_link_component codec;
+ 	struct snd_soc_dai_link_component platform;
+ 	struct snd_dmaengine_dai_dma_data dma_data;
++#endif
+ 	bool streaming;
+ };
+ 
+@@ -152,7 +161,9 @@
+ 	bool disable_wifi_frequencies;
+ 
+ 	struct cec_adapter *cec_adap;
++#ifdef CONFIG_DRM_VC4_HDMI_CEC
+ 	struct cec_msg cec_rx_msg;
++#endif
+ 	bool cec_tx_ok;
+ 	bool cec_irq_was_rx;
+ 
+@@ -221,7 +232,9 @@
+ 	 * @hdmi_jack: Represents the connection state of the HDMI plug, for
+ 	 * ALSA jack detection.
+ 	 */
++#ifdef CONFIG_DRM_VC4_HDMI_AUDIO
+ 	struct snd_soc_jack hdmi_jack;
++#endif
+ };
+ 
+ #define connector_to_vc4_hdmi(_connector)				\

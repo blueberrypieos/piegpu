@@ -1,0 +1,44 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: use DMA GEM objects for in-process simpledrm
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-28
+
+The simpledrm shadow plane reads DMA GEM CPU mappings.
+Imported buffers use their exporter mapping.
+
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/* Modified 2026-11-28: Use DMA GEM objects for in-process shadow-plane access (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/aperture.h>
+ #include <linux/clk.h>
+@@ -17,11 +18,11 @@
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
+-#include <drm/drm_fbdev_shmem.h>
++#include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+-#include <drm/drm_gem_shmem_helper.h>
++#include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_modeset_helper_vtables.h>
+ #include <drm/drm_probe_helper.h>
+@@ -818,8 +819,8 @@
+ DEFINE_DRM_GEM_FOPS(simpledrm_fops);
+ 
+ static struct drm_driver simpledrm_driver = {
+-	DRM_GEM_SHMEM_DRIVER_OPS,
+-	DRM_FBDEV_SHMEM_DRIVER_OPS,
++	DRM_GEM_DMA_DRIVER_OPS_VMAP,
++	DRM_FBDEV_DMA_DRIVER_OPS,
+ 	.name			= DRIVER_NAME,
+ 	.desc			= DRIVER_DESC,
+ 	.major			= DRIVER_MAJOR,

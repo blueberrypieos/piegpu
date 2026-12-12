@@ -1,0 +1,118 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Quiesce Panfrost for a system suspend and run its resume path after the wake
+ The job queues stop, in-flight jobs get a deadline, and the interrupts are
+ masked and the GPU powered down before the kernel is answered. A power-down
+ that does not finish refuses the suspend. After the resume the GPU is reset
+ if it was touched, and the queues restart.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-10
+
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-12-06: Complete jobs when runtime power or reset fails (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Reject queued jobs after a session mapping failure (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-10: Stop and restart the job queues for a system suspend (GPL-2.0 section 2(a)). */
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -1017,3 +1018,15 @@
+ 
+ 	return true;
+ }
++
++void pie_panfrost_job_queues(struct panfrost_device *pfdev, int run)
++{
++	int i;
++
++	for (i = 0; i < NUM_JOB_SLOTS; i++) {
++		if (run)
++			drm_sched_wqueue_start(&pfdev->js->queue[i].sched);
++		else
++			drm_sched_wqueue_stop(&pfdev->js->queue[i].sched);
++	}
++}
+--- a/drivers/gpu/drm/panfrost/pie_panfrost.c
++++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
+@@ -6,12 +6,14 @@
+ #include <lkpi/lkpi.h>
+ #include "gpud_gpu_lifecycle.h"
+ #include "gpud_gpu_memory.h"
++#include "gpud_gpu_suspend.h"
+ #include <drm/drm_drv.h>
+ #include <drm/drm_file.h>
+ #include <lkpi/pie_panfrost.h>
+ #include <lkpi/panfrost.h>
+ #include <lkpi/darwin.h>
+ #include <lkpi/pie_prime.h>
++#include <linux/delay.h>
+ #include "panfrost_gem.h"
+ #include "panfrost_device.h"
+ #include "panfrost_gpu.h"
+@@ -137,3 +139,62 @@
+ { return drm_gem_prime_import_dev_with_import(device,buffer,device->dev,flags,pie_panfrost_gem_import_sg_table); }
+ int pie_panfrost_import(struct drm_device *device,struct drm_file *file,struct dma_buf *buffer,u32 flags,u32 *handle)
+ { return drm_gem_prime_dmabuf_to_handle_with_import(device,file,buffer,flags,pie_panfrost_prime_import,handle); }
++
++enum { PIE_PANFROST_RUNNING, PIE_PANFROST_STOPPED, PIE_PANFROST_QUIESCED };
++static int pie_panfrost_system;
++static int pie_panfrost_idle(void *context) { return panfrost_job_is_idle(context); }
++static unsigned long long pie_panfrost_now(void) { return lkpi_darwin_uptime_ns(); }
++static void pie_panfrost_pause(void) { usleep_range(100,200); }
++static int pie_panfrost_powered_down(struct panfrost_device *native)
++{
++    return !(gpu_read(native,SHADER_PWRTRANS_LO)|gpu_read(native,TILER_PWRTRANS_LO)|gpu_read(native,L2_PWRTRANS_LO)|
++        gpu_read(native,SHADER_READY_LO)|gpu_read(native,TILER_READY_LO)|gpu_read(native,L2_READY_LO));
++}
++int pie_panfrost_system_suspend(struct drm_device *device,unsigned long long deadline)
++{
++    int error=pie_panfrost_error(device);
++    if (error) return error;
++    struct panfrost_device *native=device->dev_private;
++    pie_panfrost_job_queues(native,0);
++    pie_panfrost_system=PIE_PANFROST_STOPPED;
++    error=gpud_gpu_suspend_drain(pie_panfrost_idle,native,deadline,pie_panfrost_now,pie_panfrost_pause);
++    if (!error && atomic_read(&native->reset.pending)) error=-EBUSY;
++    if (error) {
++        pie_panfrost_job_queues(native,1);
++        pie_panfrost_system=PIE_PANFROST_RUNNING;
++        dev_info(native->dev,"system suspend refused result=%d",error);
++        return error;
++    }
++    if (pm_runtime_status_suspended(native->dev)) return 0;
++    pie_panfrost_system=PIE_PANFROST_QUIESCED;
++    gpud_gpu_state_set(GPUD_GPU_QUIESCING,0);
++    lkpi_darwin_io_begin();
++    panfrost_job_suspend_irq(native); panfrost_mmu_suspend_irq(native); panfrost_gpu_suspend_irq(native);
++    panfrost_gpu_power_off(native);
++    int down=pie_panfrost_powered_down(native);
++    error=lkpi_darwin_io_end();
++    if (!error && !down) {
++        dev_info(native->dev,"system suspend refused: the GPU did not power down");
++        return -EBUSY;
++    }
++    if (!error) error=lkpi_darwin_mali_suspend();
++    if (error) {
++        pie_panfrost_fail(device,error);
++        return error;
++    }
++    gpud_gpu_state_set(GPUD_GPU_SUSPENDED,0);
++    return 0;
++}
++int pie_panfrost_system_resume(struct drm_device *device,unsigned int flags)
++{
++    struct panfrost_device *native=device->dev_private;
++    int state=pie_panfrost_system,error=0;
++    pie_panfrost_system=PIE_PANFROST_RUNNING;
++    if (flags&GPUD_GPU_RESUME_LOST) {
++        error=-EIO;
++        pie_panfrost_fail(device,error);
++    } else if (state==PIE_PANFROST_QUIESCED) error=panfrost_device_reset(native);
++    if (state!=PIE_PANFROST_RUNNING) pie_panfrost_job_queues(native,1);
++    dev_info(native->dev,"system resume flags=%#x state=%d result=%d",flags,state,error);
++    return error;
++}

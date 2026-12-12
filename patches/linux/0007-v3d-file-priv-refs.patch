@@ -1,0 +1,140 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+v3d: a file's v3d_file_priv lives until its last job is freed.
+
+v3d_postclose freed the file's v3d_file_priv while jobs of the file could
+still run and write its per-queue stats (v3d_job_start_stats,
+v3d_job_update_stats): it cleared job->file_priv only for the active job
+of each GPU queue, and a CPU job (run synchronously in the scheduler's
+run_job, never the active job), or any job between the scheduler taking
+it from the entity, which lets drm_sched_entity_destroy return, and its
+run_job, still had it. A process that submits a CPU job and closes its
+file at once (exiting) had the kernel write into freed memory (a CPU job
+that maps an imported BO, patch 0006, stays in run_job long enough for
+that to happen every time: kalloc's "element modified after free").
+Linux fixed it later by counting references to the stats; here the
+v3d_file_priv itself counts them: the file's, and one for each job from
+v3d_job_init (its success) to v3d_job_free, and goes with the last. Its
+perfmons still go when the file closes (a CPU job's v3d_perfmon_find of
+one finds none then: the IDR is empty, and the LinuxKPI's mutex_destroy
+does nothing).
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -151,6 +152,7 @@
+ 		return -ENOMEM;
+ 
+ 	v3d_priv->v3d = v3d;
++	kref_init(&v3d_priv->refcount);
+ 
+ 	for (i = 0; i < V3D_MAX_QUEUES; i++) {
+ 		sched = &v3d->queue[i].sched;
+@@ -177,28 +179,29 @@
+ }
+ 
+ static void
++v3d_file_priv_release(struct kref *ref)
++{
++	kfree(container_of(ref, struct v3d_file_priv, refcount));
++}
++
++void
++v3d_file_priv_put(struct v3d_file_priv *v3d_priv)
++{
++	kref_put(&v3d_priv->refcount, v3d_file_priv_release);
++}
++
++static void
+ v3d_postclose(struct drm_device *dev, struct drm_file *file)
+ {
+-	struct v3d_dev *v3d = to_v3d_dev(dev);
+ 	struct v3d_file_priv *v3d_priv = file->driver_priv;
+-	unsigned long irqflags;
+ 	enum v3d_queue q;
+ 
+-	for (q = 0; q < V3D_MAX_QUEUES; q++) {
+-		struct v3d_queue_state *queue = &v3d->queue[q];
+-		struct v3d_job *job = queue->active_job;
+ 
++	for (q = 0; q < V3D_MAX_QUEUES; q++)
+ 		drm_sched_entity_destroy(&v3d_priv->sched_entity[q]);
+ 
+-		if (job && job->base.entity == &v3d_priv->sched_entity[q]) {
+-			spin_lock_irqsave(&queue->queue_lock, irqflags);
+-			job->file_priv = NULL;
+-			spin_unlock_irqrestore(&queue->queue_lock, irqflags);
+-		}
+-	}
+-
+ 	v3d_perfmon_close_file(v3d_priv);
+-	kfree(v3d_priv);
++	v3d_file_priv_put(v3d_priv);
+ }
+ 
+ void v3d_get_stats(const struct v3d_stats *stats, u64 timestamp,
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2015-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Return CPU mapping errors for imported buffers (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -248,6 +249,9 @@
+ 	 * &struct v3d_dev->reset_lock.
+ 	 */
+ 	unsigned int reset_counter;
++
++
++	struct kref refcount;
+ };
+ 
+ struct v3d_bo {
+@@ -651,6 +655,7 @@
+ struct v3d_perfmon *v3d_perfmon_find(struct v3d_file_priv *v3d_priv, int id);
+ void v3d_perfmon_open_file(struct v3d_file_priv *v3d_priv);
+ void v3d_perfmon_close_file(struct v3d_file_priv *v3d_priv);
++void v3d_file_priv_put(struct v3d_file_priv *v3d_priv);
+ int v3d_perfmon_create_ioctl(struct drm_device *dev, void *data,
+ 			     struct drm_file *file_priv);
+ int v3d_perfmon_destroy_ioctl(struct drm_device *dev, void *data,
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2014-2018 Broadcom
+  * Copyright (C) 2023 Raspberry Pi
+  */
++/* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/drm_syncobj.h>
+ 
+@@ -105,6 +106,9 @@
+ 	if (job->has_pm_ref)
+ 		v3d_pm_runtime_put(job->v3d);
+ 
++
++	v3d_file_priv_put(job->file_priv);
++
+ 	kfree(job);
+ }
+ 
+@@ -213,6 +217,8 @@
+ 
+ 	kref_init(&job->refcount);
+ 
++	kref_get(&v3d_priv->refcount);
++
+ 	return 0;
+ 
+ fail_job_init:

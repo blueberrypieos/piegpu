@@ -1,0 +1,46 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4: the outputs off before the device is unplugged. vc4_drm_unbind()
+called drm_dev_unplug() before drm_atomic_helper_shutdown(), so every
+disable path the shutdown commit takes (vc4_crtc_disable(), the HVS
+channel's stop, the HDMI encoder's disables) returned at drm_dev_enter()
+and the hardware went on running after piedrm unloaded: the pixel valves
+and the HVS's channels scanning the console's freed buffer, HDMI on. Only
+the shutdown's output muxing reached the hardware: it disconnected the
+running channels from their pixel valves (DSP4 and DSP5 mux 3 on the
+BCM2711), and a channel left so stalls with its FIFO full. The next load
+cannot restart it: the HVS's bind resets the muxes first, so
+vc4_crtc_disable_at_boot() finds no channel and leaves the pixel valve
+running, and on a Pi 4 that started with a display (hdmi_force_hotplug=1)
+pixelvalve4's channel came back as DISPSTAT mode "disabled", FIFO full,
+stuck at line 588: no vblank, every commit to HDMI-A-2 timed out
+(flip_done) until a reboot. The shutdown now comes first, as a system
+shutdown's (vc4_platform_drm_shutdown) does, while drm_dev_enter() still
+succeeds; the outputs are off when piedrm is gone, and the next load
+starts from them off. (It also turns HDMI 2.0 scrambling off through the
+encoder's own disable, which patch 0009's devm action had to stand in
+for.)
+
+diff -ruN a/drivers/gpu/drm/vc4/vc4_drv.c b/drivers/gpu/drm/vc4/vc4_drv.c
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2014-2015 Broadcom
+  * Copyright (C) 2013 Red Hat
+  */
++/* Modified 2026-11-28: Turn the outputs off before the device is unplugged (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom VC4 Graphics Driver
+@@ -442,8 +443,9 @@
+ {
+ 	struct drm_device *drm = dev_get_drvdata(dev);
+ 
+-	drm_dev_unplug(drm);
++
+ 	drm_atomic_helper_shutdown(drm);
++	drm_dev_unplug(drm);
+ 	dev_set_drvdata(dev, NULL);
+ }
+ 

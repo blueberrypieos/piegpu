@@ -1,0 +1,165 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Keep page-table pools and mapping errors within their session
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -1,8 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
++/* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Allocate pooled page tables and isolate mapping errors (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
++#include <lkpi/panfrost.h>
++#include <lkpi/pie_panfrost.h>
++#include "gpud_gpu_memory.h"
+ #include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+@@ -408,10 +413,17 @@
+ 			size_t pgcount, mapped = 0;
+ 			size_t pgsize = get_pgsize(iova | paddr, len, &pgcount);
+ 
+-			ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
++			int error = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
+ 				       GFP_KERNEL, &mapped);
+-			/* Don't get stuck if things have gone wrong */
+-			mapped = max(mapped, pgsize);
++			if (error || mapped != pgsize * pgcount || mapped > len) {
++				mmu->gpud_error=error ?: -EIO;
++                u64 end=iova+min(mapped,len),unwind=start_iova;
++                while (unwind<end) {
++                    size_t count,size=get_pgsize(unwind,end-unwind,&count);
++                    ops->unmap_pages(ops,unwind,size,count,NULL); unwind+=size*count;
++                }
++				return error ?: -EIO;
++			}
+ 			iova += mapped;
+ 			paddr += mapped;
+ 			len -= mapped;
+@@ -442,8 +454,9 @@
+ 	if (WARN_ON(IS_ERR(sgt)))
+ 		return PTR_ERR(sgt);
+ 
+-	mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
++	int ret = mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+ 		   prot, sgt);
++	if (ret) return ret;
+ 	mapping->active = true;
+ 
+ 	return 0;
+@@ -612,7 +625,7 @@
+ 		if (pages[i])
+ 			continue;
+ 
+-		pages[i] = shmem_read_mapping_page(mapping, i);
++		pages[i] = lkpi_panfrost_heap_page(mapping, i);
+ 		if (IS_ERR(pages[i])) {
+ 			ret = PTR_ERR(pages[i]);
+ 			pages[i] = NULL;
+@@ -630,8 +643,12 @@
+ 	if (ret)
+ 		goto err_map;
+ 
+-	mmu_map_sg(pfdev, bomapping->mmu, addr,
++	ret = mmu_map_sg(pfdev, bomapping->mmu, addr,
+ 		   IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);
++	if (ret) {
++		dma_unmap_sgtable(pfdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
++		goto err_map;
++	}
+ 
+ 	bomapping->active = true;
+ 	bo->heap_rss_size += SZ_2M;
+@@ -675,12 +692,13 @@
+ 
+ 	free_io_pgtable_ops(mmu->pgtbl_ops);
+ 	drm_mm_takedown(&mmu->mm);
++	lkpi_panfrost_pool_destroy(mmu->gpud_tables);
+ 	kfree(mmu);
+ }
+ 
+ void panfrost_mmu_ctx_put(struct panfrost_mmu *mmu)
+ {
+-	kref_put(&mmu->refcount, panfrost_mmu_release_ctx);
++	if (mmu) kref_put(&mmu->refcount, panfrost_mmu_release_ctx);
+ }
+ 
+ struct panfrost_mmu *panfrost_mmu_ctx_get(struct panfrost_mmu *mmu)
+@@ -716,7 +734,7 @@
+ 	}
+ }
+ 
+-struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
++struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev,struct gpud_gpu_budget *budget)
+ {
+ 	u32 va_bits = GPU_MMU_FEATURES_VA_BITS(pfdev->features.mmu_features);
+ 	u32 pa_bits = GPU_MMU_FEATURES_PA_BITS(pfdev->features.mmu_features);
+@@ -740,6 +758,8 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	mmu->pfdev = pfdev;
++	mmu->gpud_tables=lkpi_panfrost_pool_create(budget);
++	if (!mmu->gpud_tables) { kfree(mmu); return ERR_PTR(-ENOMEM); }
+ 	spin_lock_init(&mmu->mm_lock);
+ 
+ 	/* 4G enough for now. can be 48-bit */
+@@ -752,7 +772,9 @@
+ 	mmu->pgtbl_cfg = (struct io_pgtable_cfg) {
+ 		.pgsize_bitmap	= SZ_4K | SZ_2M,
+ 		.ias		= va_bits,
+-		.oas		= pa_bits,
++		.oas		= min(pa_bits, gpud_gpu_dma_bits()),
++		.alloc = pie_panfrost_table_alloc,
++		.free = pie_panfrost_table_free,
+ 		.coherent_walk	= pfdev->coherent,
+ 		.tlb		= &mmu_tlb_ops,
+ 		.iommu_dev	= pfdev->dev,
+@@ -760,7 +782,7 @@
+ 
+ 	mmu->pgtbl_ops = alloc_io_pgtable_ops(fmt, &mmu->pgtbl_cfg, mmu);
+ 	if (!mmu->pgtbl_ops) {
+-		ret = -EINVAL;
++		ret = -ENOMEM;
+ 		goto err_free_mmu;
+ 	}
+ 
+@@ -776,6 +798,7 @@
+ 	free_io_pgtable_ops(mmu->pgtbl_ops);
+ 
+ err_free_mmu:
++	lkpi_panfrost_pool_destroy(mmu->gpud_tables);
+ 	kfree(mmu);
+ 	return ERR_PTR(ret);
+ }
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.h
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.h
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
++/* Modified 2026-12-06: Create page-table pools with an explicit session budget (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __PANFROST_MMU_H__
+ #define __PANFROST_MMU_H__
+@@ -7,6 +8,7 @@
+ struct panfrost_gem_mapping;
+ struct panfrost_file_priv;
+ struct panfrost_mmu;
++struct gpud_gpu_budget;
+ 
+ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping);
+ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping);
+@@ -21,6 +23,6 @@
+ 
+ struct panfrost_mmu *panfrost_mmu_ctx_get(struct panfrost_mmu *mmu);
+ void panfrost_mmu_ctx_put(struct panfrost_mmu *mmu);
+-struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev);
++struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev,struct gpud_gpu_budget *budget);
+ 
+ #endif

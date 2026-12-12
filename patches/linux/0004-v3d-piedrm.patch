@@ -1,0 +1,258 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+v3d on piedrm, which has no runtime PM (CONFIG_PM): V3D is powered from
+probe (v3d_power_resume), as Linux's v3d has it without CONFIG_PM, and
+stays powered, as the firmware leaves it: remove quiesces it
+(v3d_power_quiesce: interrupts off, caches clean) rather than powering it
+off through its SMS, which the next probe would have to power on again.
+
+- What runs on its own must not touch V3D once its power has gone
+  (its registers stall the bus then): v3d->powered says whether it is
+  powered, which the interrupt handlers (threads here, which may run
+  after v3d_irq_disable's synchronize_irq for an interrupt that came
+  before it) and v3d_mmu_flush_all (a BO freed with a job) check, the
+  latter under v3d->power_lock, which v3d_power_resume,
+  v3d_power_quiesce and v3d_power_suspend take to change it.
+- Remove lets the schedulers free the jobs that are done (and the BOs
+  only they held) before it quiesces V3D (v3d_sched_drain).
+- Probe enables V3D's interrupts again once it knows how many cores
+  there are: v3d_power_resume runs before v3d->cores is read (0 then,
+  so it leaves the core's interrupts as it finds them), and only a
+  runtime resume would enable them later.
+- No sysfs: v3d_sysfs.c is not compiled, and its init and destroy do
+  nothing (the GPU's statistics are in each DRM file's fdinfo).
+
+diff -ruN a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
++/* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -431,6 +432,10 @@
+ 
+ 	v3d_init_hw_state(v3d);
+ 
++
++	if (!IS_ENABLED(CONFIG_PM))
++		v3d_irq_enable(v3d);
++
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+ 	pm_runtime_use_autosuspend(dev);
+ 
+@@ -458,6 +463,31 @@
+ 	return ret;
+ }
+ 
++
++static void v3d_sched_drain(struct v3d_dev *v3d)
++{
++	enum v3d_queue q;
++
++	for (q = 0; q < V3D_MAX_QUEUES; q++) {
++		struct drm_gpu_scheduler *sched = &v3d->queue[q].sched;
++		int i;
++
++		if (!sched->ready)
++			continue;
++		for (i = 0; i < 100; i++) {
++			bool idle;
++
++			spin_lock(&sched->job_list_lock);
++			idle = list_empty(&sched->pending_list);
++			spin_unlock(&sched->job_list_lock);
++			if (idle)
++				break;
++			flush_workqueue(sched->submit_wq);
++			msleep(10);
++		}
++	}
++}
++
+ static void v3d_platform_drm_remove(struct platform_device *pdev)
+ {
+ 	struct drm_device *drm = platform_get_drvdata(pdev);
+@@ -468,11 +498,12 @@
+ 
+ 	drm_dev_unregister(drm);
+ 
++	v3d_sched_drain(v3d);
++
+ 	pm_runtime_suspend(dev);
+ 
+-	/* If PM is disabled, we need to call v3d_power_suspend() manually. */
+-	if (!IS_ENABLED(CONFIG_PM))
+-		v3d_power_suspend(dev);
++
++	v3d_power_quiesce(v3d);
+ 
+ 	v3d_gem_destroy(drm);
+ 
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2015-2018 Broadcom */
++/* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -207,6 +208,10 @@
+ 	 * a GPU reset happens. It must be protected by @reset_lock.
+ 	 */
+ 	unsigned int reset_counter;
++
++
++	bool powered;
++	struct mutex power_lock;
+ };
+ 
+ static inline struct v3d_dev *
+@@ -614,6 +619,7 @@
+ /* v3d_power.c */
+ int v3d_power_suspend(struct device *dev);
+ int v3d_power_resume(struct device *dev);
++void v3d_power_quiesce(struct v3d_dev *v3d);
+ 
+ static __always_inline int v3d_pm_runtime_get(struct v3d_dev *v3d)
+ {
+@@ -655,6 +661,6 @@
+ int v3d_perfmon_set_global_ioctl(struct drm_device *dev, void *data,
+ 				 struct drm_file *file_priv);
+ 
+-/* v3d_sysfs.c */
+-int v3d_sysfs_init(struct device *dev);
+-void v3d_sysfs_destroy(struct device *dev);
++
++static inline int v3d_sysfs_init(struct device *dev) { return 0; }
++static inline void v3d_sysfs_destroy(struct device *dev) { }
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
++/* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -298,6 +299,9 @@
+ 	ret = drmm_mutex_init(dev, &v3d->cache_clean_lock);
+ 	if (ret)
+ 		return ret;
++	ret = drmm_mutex_init(dev, &v3d->power_lock);
++	if (ret)
++		return ret;
+ 
+ 	/* Note: We don't allocate address 0.  Various bits of HW
+ 	 * treat 0 as special, such as the occlusion query counters
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2014-2018 Broadcom */
++/* Modified 2026-11-28: Ignore interrupts while V3D is not powered (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -104,6 +105,10 @@
+ 	u32 intsts;
+ 	irqreturn_t status = IRQ_NONE;
+ 
++
++	if (!READ_ONCE(v3d->powered))
++		return IRQ_NONE;
++
+ 	intsts = V3D_CORE_READ(0, V3D_CTL_INT_STS);
+ 
+ 	/* Acknowledge the interrupts we're handling here. */
+@@ -156,6 +161,9 @@
+ 	u32 intsts;
+ 	irqreturn_t status = IRQ_NONE;
+ 
++	if (!READ_ONCE(v3d->powered))
++		return IRQ_NONE;
++
+ 	intsts = V3D_READ(V3D_HUB_INT_STS);
+ 
+ 	/* Acknowledge the interrupts we're handling here. */
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2017-2018 Broadcom */
++/* Modified 2026-11-28: Flush the MMU only while V3D is powered (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -73,7 +74,10 @@
+ 	if (!pm_runtime_get_if_active(v3d->drm.dev))
+ 		return 0;
+ 
+-	ret = v3d_mmu_flush_all_locked(v3d);
++
++	mutex_lock(&v3d->power_lock);
++	ret = READ_ONCE(v3d->powered) ? v3d_mmu_flush_all_locked(v3d) : 0;
++	mutex_unlock(&v3d->power_lock);
+ 
+ 	v3d_pm_runtime_put(v3d);
+ 	return ret;
+--- a/drivers/gpu/drm/v3d/v3d_power.c
++++ b/drivers/gpu/drm/v3d/v3d_power.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2026 Raspberry Pi */
++/* Modified 2026-11-28: Track whether V3D is powered without runtime PM (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ 
+@@ -50,6 +51,10 @@
+ 	struct v3d_dev *v3d = to_v3d_dev(drm);
+ 	int ret;
+ 
++	mutex_lock(&v3d->power_lock);
++	WRITE_ONCE(v3d->powered, false);
++	mutex_unlock(&v3d->power_lock);
++
+ 	v3d_irq_disable(v3d);
+ 
+ 	/* Always clean V3D caches on shutdown. */
+@@ -58,6 +63,7 @@
+ 	ret = v3d_suspend_sms(v3d);
+ 	if (ret) {
+ 		v3d_irq_enable(v3d);
++		WRITE_ONCE(v3d->powered, true);
+ 		return ret;
+ 	}
+ 
+@@ -66,6 +72,17 @@
+ 	return 0;
+ }
+ 
++
++void v3d_power_quiesce(struct v3d_dev *v3d)
++{
++	mutex_lock(&v3d->power_lock);
++	WRITE_ONCE(v3d->powered, false);
++	mutex_unlock(&v3d->power_lock);
++
++	v3d_irq_disable(v3d);
++	v3d_clean_caches(v3d);
++}
++
+ int v3d_power_resume(struct device *dev)
+ {
+ 	struct drm_device *drm = dev_get_drvdata(dev);
+@@ -84,6 +101,9 @@
+ 
+ 	v3d_init_hw_state(v3d);
+ 	v3d_mmu_set_page_table(v3d);
++	mutex_lock(&v3d->power_lock);
++	WRITE_ONCE(v3d->powered, true);
++	mutex_unlock(&v3d->power_lock);
+ 	v3d_irq_enable(v3d);
+ 
+ 	return 0;

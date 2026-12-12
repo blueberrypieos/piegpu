@@ -1,0 +1,174 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Fail only the owning MMU when cached table publication fails
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -3,6 +3,7 @@
+ /* Copyright 2019 Collabora ltd. */
+ /* Modified 2026-12-06: Complete jobs when runtime power or reset fails (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Reject queued jobs after a session mapping failure (GPL-2.0 section 2(a)). */
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -387,7 +388,8 @@
+ 	int slot = panfrost_job_get_slot(job);
+ 	struct dma_fence *fence = NULL;
+ 
+-	if (pfdev->gpud_error) { dma_fence_set_error(&job->base.s_fence->finished,pfdev->gpud_error); return NULL; }
++	if (READ_ONCE(job->mmu->gpud_error)) { dma_fence_set_error(&job->base.s_fence->finished,READ_ONCE(job->mmu->gpud_error)); return NULL; }
++	if (READ_ONCE(pfdev->gpud_error)) { dma_fence_set_error(&job->base.s_fence->finished,READ_ONCE(pfdev->gpud_error)); return NULL; }
+ 	if (atomic_read(&job->gpud_file->gpud_cancelled)) {
+ 		dma_fence_set_error(&job->base.s_fence->finished, -ECANCELED);
+ 		return NULL;
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -3,10 +3,12 @@
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Allocate pooled page tables and isolate mapping errors (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Publish session mapping failures before reporting them (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Propagate page-table publication failures to the owning MMU (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
+ #include <lkpi/panfrost.h>
++#include <lkpi/darwin.h>
+ #include <lkpi/pie_panfrost.h>
+ #include "gpud_gpu_memory.h"
+ #include <linux/atomic.h>
+@@ -396,44 +398,40 @@
+ 	pm_runtime_put_autosuspend(pfdev->dev);
+ }
+ 
+-static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
+-		      u64 iova, int prot, struct sg_table *sgt)
++static int mmu_map_sg(struct panfrost_device *pfdev,struct panfrost_mmu *mmu,u64 iova,int prot,struct sg_table *sgt)
+ {
+-	unsigned int count;
+-	struct scatterlist *sgl;
+-	struct io_pgtable_ops *ops = mmu->pgtbl_ops;
+-	u64 start_iova = iova;
+-
+-	for_each_sgtable_dma_sg(sgt, sgl, count) {
+-		unsigned long paddr = sg_dma_address(sgl);
+-		size_t len = sg_dma_len(sgl);
+-
+-		dev_dbg(pfdev->dev, "map: as=%d, iova=%llx, paddr=%lx, len=%zx", mmu->as, iova, paddr, len);
+-
+-		while (len) {
+-			size_t pgcount, mapped = 0;
+-			size_t pgsize = get_pgsize(iova | paddr, len, &pgcount);
+-
+-			int error = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
+-				       GFP_KERNEL, &mapped);
+-			if (error || mapped != pgsize * pgcount || mapped > len) {
+-				WRITE_ONCE(mmu->gpud_error,error ?: -EIO);
+-                u64 end=iova+min(mapped,len),unwind=start_iova;
+-                while (unwind<end) {
+-                    size_t count,size=get_pgsize(unwind,end-unwind,&count);
+-                    ops->unmap_pages(ops,unwind,size,count,NULL); unwind+=size*count;
+-                }
+-				return error ?: -EIO;
+-			}
+-			iova += mapped;
+-			paddr += mapped;
+-			len -= mapped;
+-		}
+-	}
+-
+-	panfrost_mmu_flush_range(pfdev, mmu, start_iova, iova - start_iova);
+-
+-	return 0;
++    unsigned int count;
++    struct scatterlist *sgl;
++    struct io_pgtable_ops *ops=mmu->pgtbl_ops;
++    u64 start=iova;
++    int error=READ_ONCE(mmu->gpud_error);
++    if (error) return error;
++    lkpi_darwin_io_begin();
++    for_each_sgtable_dma_sg(sgt,sgl,count) {
++        unsigned long paddr=sg_dma_address(sgl);
++        size_t len=sg_dma_len(sgl);
++        while (len) {
++            size_t pages,mapped=0,size=get_pgsize(iova|paddr,len,&pages);
++            error=ops->map_pages(ops,iova,paddr,size,pages,prot,GFP_KERNEL,&mapped);
++            error=READ_ONCE(mmu->gpud_error)?:lkpi_darwin_io_status()?:error;
++            if (!error && (mapped!=size*pages || mapped>len)) error=-EIO;
++            size_t advance=min(mapped,len);
++            iova+=advance; paddr+=advance; len-=advance;
++            if (error) goto failed;
++        }
++    }
++    panfrost_mmu_flush_range(pfdev,mmu,start,iova-start);
++    error=lkpi_darwin_io_status();
++    if (error) goto failed;
++    return lkpi_darwin_io_end();
++failed:
++    WRITE_ONCE(mmu->gpud_error,error);
++    while (start<iova) {
++        size_t pages,size=get_pgsize(start,iova-start,&pages);
++        ops->unmap_pages(ops,start,size,pages,NULL); start+=size*pages;
++    }
++    lkpi_darwin_io_end();
++    return error;
+ }
+ 
+ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
+@@ -476,6 +474,7 @@
+ 	if (WARN_ON(!mapping->active))
+ 		return;
+ 
++	lkpi_darwin_io_begin();
+ 	dev_dbg(pfdev->dev, "unmap: as=%d, iova=%llx, len=%zx",
+ 		mapping->mmu->as, iova, len);
+ 
+@@ -496,6 +495,8 @@
+ 	panfrost_mmu_flush_range(pfdev, mapping->mmu,
+ 				 mapping->mmnode.start << PAGE_SHIFT, len);
+ 	mapping->active = false;
++    int access=lkpi_darwin_io_end();
++    if (access) WRITE_ONCE(mapping->mmu->gpud_error,access);
+ }
+ 
+ static void mmu_tlb_inv_context_s1(void *cookie)
+@@ -783,7 +784,7 @@
+ 
+ 	mmu->pgtbl_ops = alloc_io_pgtable_ops(fmt, &mmu->pgtbl_cfg, mmu);
+ 	if (!mmu->pgtbl_ops) {
+-		ret = -ENOMEM;
++		ret = READ_ONCE(mmu->gpud_error)?:-ENOMEM;
+ 		goto err_free_mmu;
+ 	}
+ 
+--- a/drivers/gpu/drm/panfrost/pie_panfrost.c
++++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
+@@ -8,6 +8,7 @@
+ #include <drm/drm_file.h>
+ #include <lkpi/pie_panfrost.h>
+ #include <lkpi/panfrost.h>
++#include <lkpi/darwin.h>
+ #include <lkpi/pie_prime.h>
+ #include "panfrost_gem.h"
+ #include "panfrost_device.h"
+@@ -81,7 +82,15 @@
+ void *pie_panfrost_table_alloc(void *cookie,size_t size,gfp_t flags)
+ {
+     struct panfrost_mmu *mmu=cookie;
+-    return lkpi_panfrost_pool_alloc(mmu->gpud_tables,size,flags);
++    lkpi_darwin_io_begin();
++    void *pages=lkpi_panfrost_pool_alloc(mmu->gpud_tables,size,flags);
++    int error=lkpi_darwin_io_end();
++    if (error) {
++        WRITE_ONCE(mmu->gpud_error,error);
++        if (pages) lkpi_panfrost_pool_free(mmu->gpud_tables,pages,size);
++        return NULL;
++    }
++    return pages;
+ }
+ void pie_panfrost_table_free(void *cookie,void *pages,size_t size)
+ {

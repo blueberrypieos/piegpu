@@ -1,0 +1,129 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: reserve incoming active and pending display lists at bind
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-28: Let the process driver choose the TXP match table (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Wait only for the commits of each output's own channel (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Reserve incoming live display lists (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -358,6 +359,7 @@
+ 	 * list.  Units are dwords.
+ 	 */
+ 	struct drm_mm dlist_mm;
++	struct drm_mm_node incoming_dlists[2 * HVS_NUM_CHANNELS];
+ 
+ 	/* Memory manager for the LBM memory used by HVS scaling. */
+ 	struct drm_mm lbm_mm;
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-28: Keep process IRQ underrun accounting without the kernel diagnostic getter (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release host display-list metadata after handoff (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Finish queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Reserve incoming active and pending display lists at bind (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1588,6 +1589,81 @@
+ 	return 0;
+ }
+ 
++static int gpud_hvs_reserve_incoming(struct vc4_hvs *hvs)
++{
++    struct { unsigned int start, end; } ranges[2 * HVS_NUM_CHANNELS];
++    unsigned int count = 0;
++    unsigned int allocator_end = SCALER_DLIST_SIZE / sizeof(u32);
++    bool gen6 = hvs->vc4->gen >= VC4_GEN_6_C;
++    unsigned int total = hvs->dlist_mem_size + (gen6 ? 0 : HVS_BOOTLOADER_DLIST_END);
++    if (kunit_get_current_test())
++        return 0;
++    for (unsigned int channel = 0; channel < HVS_NUM_CHANNELS; channel++) {
++        u32 control = HVS_READ(gen6 ? SCALER6_DISPX_CTRL0(channel) : SCALER_DISPCTRLX(channel));
++        if (!(control & BIT(31)))
++            continue;
++        u32 heads[2] = {
++            HVS_READ(gen6 ? SCALER6_DISPX_DL(channel) : SCALER_DISPLACTX(channel)),
++            HVS_READ(gen6 ? SCALER6_DISPX_LPTRS(channel) : SCALER_DISPLISTX(channel)),
++        };
++        for (unsigned int which = 0; which < 2; which++) {
++            unsigned int head = gen6 ? heads[which] & SCALER6_DISPX_DL_LACT_MASK : heads[which];
++            if (head >= min(total, allocator_end))
++                continue;
++            unsigned int words = 0;
++            bool ended = false;
++            while (words < 256 && words < total - head) {
++                u32 value = readl(hvs->dlist + head + words);
++                if (value & SCALER_CTL0_END) {
++                    words++;
++                    ended = true;
++                    break;
++                }
++                unsigned int step = VC4_GET_FIELD(value, SCALER_CTL0_SIZE);
++                if (!step || step > 256 - words || step > total - head - words)
++                    break;
++                words += step;
++            }
++            if (!ended) {
++                drm_err(&hvs->vc4->base, "incoming list channel=%u head=%u words=%u expected END within 256 words\n",
++                        channel, head, words);
++                return -EINVAL;
++            }
++            unsigned int start = max_t(unsigned int, HVS_BOOTLOADER_DLIST_END, head);
++            unsigned int end = min(head + words, allocator_end);
++            if (start < end) {
++                ranges[count].start = start;
++                ranges[count++].end = end;
++            }
++        }
++    }
++    for (unsigned int i = 0; i < count; i++)
++        for (unsigned int j = i + 1; j < count; j++)
++            if (ranges[j].start < ranges[i].start) {
++                unsigned int start = ranges[i].start, end = ranges[i].end;
++                ranges[i] = ranges[j];
++                ranges[j].start = start;
++                ranges[j].end = end;
++            }
++    unsigned int node_index = 0;
++    for (unsigned int i = 0; i < count; i++) {
++        unsigned int start = ranges[i].start, end = ranges[i].end;
++        while (i + 1 < count && ranges[i + 1].start <= end)
++            end = max(end, ranges[++i].end);
++        struct drm_mm_node *node = &hvs->incoming_dlists[node_index++];
++        node->start = start;
++        node->size = end - start;
++        int error = drm_mm_reserve_node(&hvs->dlist_mm, node);
++        if (error) {
++            drm_err(&hvs->vc4->base, "reserve incoming list start=%u words=%u result=%d expected=0\n",
++                    start, end - start, error);
++            return error;
++        }
++        drm_info(&hvs->vc4->base, "reserved incoming display list start=%u words=%u until unbind\n", start, end - start);
++    }
++    return 0;
++}
++
+ struct vc4_hvs *__vc4_hvs_alloc(struct vc4_dev *vc4,
+ 				void __iomem *regs,
+ 				struct platform_device *pdev)
+@@ -2202,6 +2278,10 @@
+ 	else
+ 		hvs->dlist = hvs->regs + SCALER_DLIST_START;
+ 
++	ret = gpud_hvs_reserve_incoming(hvs);
++	if (ret)
++		return ret;
++
+ 	if (vc4->gen >= VC4_GEN_6_C)
+ 		ret = vc6_hvs_hw_init(hvs);
+ 	else

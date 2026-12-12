@@ -1,0 +1,152 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: stop inherited pixel valves before changing HVS routing or COB
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_crtc.c
++++ b/drivers/gpu/drm/vc4/vc4_crtc.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2015 Broadcom
+  */
++/* Modified 2026-12-08: Diagnose inherited shutdown and skip unrouted pixel valves (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 CRTC module
+@@ -581,6 +582,9 @@
+ 		return 0;
+ 
+ 	channel = vc4_hvs_get_fifo_from_output(vc4->hvs, vc4_crtc->data->hvs_output);
++	drm_info(drm, "inherited CRTC=%u output=%u channel=%d expected=0..%u control=%#x vcontrol=%#x\n",
++		 crtc->base.id, vc4_crtc->data->hvs_output, channel,
++		 HVS_NUM_CHANNELS - 1, CRTC_READ(PV_CONTROL), CRTC_READ(PV_V_CONTROL));
+ 	if (channel < 0)
+ 		return 0;
+ 
+@@ -603,6 +607,13 @@
+ 	if (ret)
+ 		return ret;
+ 
++	u32 control = CRTC_READ(PV_CONTROL);
++	u32 vcontrol = CRTC_READ(PV_V_CONTROL);
++	drm_info(drm, "inherited CRTC=%u stopped control_enable=%#x vcontrol_enable=%#x expected=0,0\n",
++		 crtc->base.id, control & PV_CONTROL_EN, vcontrol & PV_VCONTROL_VIDEN);
++	if ((control & PV_CONTROL_EN) || (vcontrol & PV_VCONTROL_VIDEN))
++		return -EIO;
++
+ 	/*
+ 	 * post_crtc_powerdown will have called pm_runtime_put, so we
+ 	 * don't need it here otherwise we'll get the reference counting
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-28: Turn the outputs off before the device is unplugged (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release process state while retaining console scan-out (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Finish vblank and queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom VC4 Graphics Driver
+@@ -426,8 +427,14 @@
+ 		goto err;
+ 
+ 	if (!vc4->firmware_kms) {
+-		drm_for_each_crtc(crtc, drm)
+-			vc4_crtc_disable_at_boot(crtc);
++		drm_for_each_crtc(crtc, drm) {
++			ret = vc4_crtc_disable_at_boot(crtc);
++			if (ret)
++				goto err;
++		}
++		ret = vc4_hvs_hw_init(vc4->hvs);
++		if (ret)
++			goto err;
+ 	}
+ 
+ 	ret = drm_dev_register(drm, 0);
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-28: Wait only for the commits of each output's own channel (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Reserve incoming live display lists (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -1094,6 +1095,7 @@
+ struct vc4_hvs *__vc4_hvs_alloc(struct vc4_dev *vc4,
+ 				void __iomem *regs,
+ 				struct platform_device *pdev);
++int vc4_hvs_hw_init(struct vc4_hvs *hvs);
+ void vc4_hvs_stop_channel(struct vc4_hvs *hvs, unsigned int output);
+ int vc4_hvs_get_fifo_from_output(struct vc4_hvs *hvs, unsigned int output);
+ u8 vc4_hvs_get_fifo_frame_count(struct vc4_hvs *hvs, unsigned int fifo);
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -10,6 +10,7 @@
+ /* Modified 2026-11-26: Reserve incoming active and pending display lists at bind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release the handle allocators at unbind (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Defer hardware setup until inherited pipelines stop (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1821,7 +1822,7 @@
+ 	return hvs;
+ }
+ 
+-static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
++static int vc4_hvs_pre6_hw_init(struct vc4_hvs *hvs)
+ {
+ 	struct vc4_dev *vc4 = hvs->vc4;
+ 	u32 dispctrl, reg;
+@@ -2216,6 +2217,20 @@
+ 	return 0;
+ }
+ 
++int vc4_hvs_hw_init(struct vc4_hvs *hvs)
++{
++	int ret;
++
++	if (hvs->vc4->gen >= VC4_GEN_6_C)
++		ret = vc6_hvs_hw_init(hvs);
++	else
++		ret = vc4_hvs_pre6_hw_init(hvs);
++	if (ret)
++		return ret;
++
++	return vc4_hvs_cob_init(hvs);
++}
++
+ static int vc4_hvs_bind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+@@ -2311,13 +2326,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (vc4->gen >= VC4_GEN_6_C)
+-		ret = vc6_hvs_hw_init(hvs);
+-	else
+-		ret = vc4_hvs_hw_init(hvs);
+-	if (ret)
+-		return ret;
+-
+ 	/* Upload filter kernels.  We only have the two for now, so we
+ 	 * keep them around for the lifetime of the driver.
+ 	 */
+@@ -2332,10 +2340,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = vc4_hvs_cob_init(hvs);
+-	if (ret)
+-		return ret;
+-
+ 	if (vc4->gen < VC4_GEN_6_C) {
+ 		ret = devm_request_irq(dev, platform_get_irq(pdev, 0),
+ 				       vc4_hvs_irq_handler, 0, "vc4 hvs", drm);

@@ -1,0 +1,83 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Walk inactive Gen6 records and bound incoming display list reservations
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-07
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -17,6 +17,7 @@
+ /* Modified 2026-11-26: Fail display-list allocation without reclaiming unretired lists (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Acknowledge channel flags and count short-frame interrupts (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Bound incoming list discovery by SRAM and reserve unrecognized tails (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-07: Walk inactive Gen6 display records and bound inherited list reservations (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1662,10 +1663,12 @@
+ static int gpud_hvs_reserve_incoming(struct vc4_hvs *hvs)
+ {
+     struct { unsigned int start, end; } ranges[2 * HVS_NUM_CHANNELS];
+-    unsigned int count = 0;
++    unsigned int count = 0, head_count = 0;
++    unsigned int heads[2 * HVS_NUM_CHANNELS], channels[2 * HVS_NUM_CHANNELS];
+     unsigned int allocator_end = SCALER_DLIST_SIZE / sizeof(u32);
+     bool gen6 = hvs->vc4->gen >= VC4_GEN_6_C;
+     unsigned int total = hvs->dlist_mem_size + (gen6 ? 0 : HVS_BOOTLOADER_DLIST_END);
++    unsigned int limit = min(total, allocator_end);
+     if (kunit_get_current_test())
+         return 0;
+     for (unsigned int channel = 0; channel < HVS_NUM_CHANNELS; channel++) {
+@@ -1673,26 +1676,35 @@
+         if (!(control & BIT(31)))
+             continue;
+         hvs->incoming_channels |= BIT(channel);
+-        u32 heads[2] = {
++        u32 pointers[2] = {
+             HVS_READ(gen6 ? SCALER6_DISPX_DL(channel) : SCALER_DISPLACTX(channel)),
+             HVS_READ(gen6 ? SCALER6_DISPX_LPTRS(channel) : SCALER_DISPLISTX(channel)),
+         };
+         for (unsigned int which = 0; which < 2; which++) {
+-            unsigned int head = gen6 ? heads[which] & SCALER6_DISPX_DL_LACT_MASK : heads[which];
+-            if (head >= min(total, allocator_end))
++            unsigned int head = gen6 ? pointers[which] & SCALER6_DISPX_DL_LACT_MASK : pointers[which];
++            if (head >= limit)
+                 continue;
+-            struct gpud_incoming_span span = gpud_incoming_span(gpud_hvs_incoming_read,
+-                    hvs, head, min(total, allocator_end));
+-            unsigned int words = span.words;
+-            if (!span.ended)
+-                drm_warn(&hvs->vc4->base, "incoming list channel=%u head=%u walked=%u control=%#x END=0 expected=1; reserving remaining SRAM words=%u limit=%u until unbind\n",
+-                        channel, head, span.walked, span.control, words, min(total, allocator_end));
+-            unsigned int start = max_t(unsigned int, HVS_BOOTLOADER_DLIST_END, head);
+-            unsigned int end = min(head + words, allocator_end);
+-            if (start < end) {
+-                ranges[count].start = start;
+-                ranges[count++].end = end;
+-            }
++            heads[head_count] = head;
++            channels[head_count++] = channel;
++        }
++    }
++    for (unsigned int i = 0; i < head_count; i++) {
++        unsigned int head = heads[i];
++        unsigned int end_limit = gpud_incoming_limit(heads, head_count, head, limit);
++        struct gpud_incoming_span span = gpud_incoming_span(gpud_hvs_incoming_read,
++                hvs, head, limit, gen6);
++        unsigned int words = span.ended ? span.words : end_limit - head;
++        drm_info(&hvs->vc4->base, "incoming list channel=%u head=%u gen6=%u first_controls=%#x,%#x,%#x,%#x controls=%u words=%u END=%u limit=%u fallback_limit=%u\n",
++                channels[i], head, gen6, span.first[0], span.first[1], span.first[2], span.first[3],
++                span.first_count, words, span.ended, limit, end_limit);
++        if (!span.ended)
++            drm_warn(&hvs->vc4->base, "incoming list channel=%u head=%u walked=%u control=%#x END=0 expected=1; reserving bounded tail words=%u limit=%u until unbind\n",
++                    channels[i], head, span.walked, span.control, words, end_limit);
++        unsigned int start = max_t(unsigned int, HVS_BOOTLOADER_DLIST_END, head);
++        unsigned int end = min(head + words, allocator_end);
++        if (start < end) {
++            ranges[count].start = start;
++            ranges[count++].end = end;
+         }
+     }
+     for (unsigned int i = 0; i < count; i++)

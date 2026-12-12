@@ -1,0 +1,64 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4: the HVS channel's FIFO checked before its reset as well as after. On
+the BCM2711, __vc4_hvs_stop_channel() warned (WARN_ON_ONCE, once a load)
+each time channel 1 stopped: after the reset its DISPSTAT reads neither
+EMPTY nor FULL, and stays so (0x01228438 right after it, the same 21 ms
+later), though just before the reset it read EMPTY with the frame done
+(mode EOF, 0xd1228438) every time it was looked at, and the channel then
+starts again normally (vblanks at 60 Hz after a mode set, an unload and a
+load). Channel 0 reads EMPTY on both sides. Channel 1 is HDMI-A-2's
+(pixelvalve4) whenever both HDMI outputs are on; it stops at each of that
+output's mode sets, and at each unload now that the outputs go off then
+(patch 0010).
+Read before the reset alone, the check warned in turn about once in 150
+fast reloads (tests/kexts/piedrm/pi.sh's cycles, unloading 0-1.5 s after
+a load): channel 0 read 0xa01ac00a, running at line 10 with its FIFO
+FULL, as the pixel valve had stopped just as the HVS began a frame,
+whose first lines the reset dropped (0x101ac00a after it: disabled,
+EMPTY, as Linux's check sees it), and the channel started again normally.
+The warning now means what it is for, a FIFO that the reset left with
+something in it: it is given only if the FIFO was not empty either
+before the reset or after it. The mode check stays after the reset.
+
+diff -ruN a/drivers/gpu/drm/vc4/vc4_hvs.c b/drivers/gpu/drm/vc4/vc4_hvs.c
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2015 Broadcom
+  */
+ /* Modified 2026-11-28: Take the DRM device from the component bind data (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Check the channel FIFO before its reset as well as after (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1042,6 +1043,7 @@
+ {
+ 	struct vc4_dev *vc4 = hvs->vc4;
+ 	struct drm_device *drm = &vc4->base;
++	u32 stat;
+ 	int idx;
+ 
+ 	WARN_ON_ONCE(vc4->gen > VC4_GEN_5);
+@@ -1052,6 +1054,9 @@
+ 	if (!(HVS_READ(SCALER_DISPCTRLX(chan)) & SCALER_DISPCTRLX_ENABLE))
+ 		goto out;
+ 
++
++	stat = HVS_READ(SCALER_DISPSTATX(chan));
++
+ 	HVS_WRITE(SCALER_DISPCTRLX(chan), SCALER_DISPCTRLX_RESET);
+ 	HVS_WRITE(SCALER_DISPCTRLX(chan), 0);
+ 
+@@ -1062,7 +1067,9 @@
+ 				   SCALER_DISPSTATX_MODE) !=
+ 		     SCALER_DISPSTATX_MODE_DISABLED);
+ 
+-	WARN_ON_ONCE((HVS_READ(SCALER_DISPSTATX(chan)) &
++	WARN_ON_ONCE((stat & (SCALER_DISPSTATX_FULL | SCALER_DISPSTATX_EMPTY)) !=
++		     SCALER_DISPSTATX_EMPTY &&
++		     (HVS_READ(SCALER_DISPSTATX(chan)) &
+ 		      (SCALER_DISPSTATX_FULL | SCALER_DISPSTATX_EMPTY)) !=
+ 		     SCALER_DISPSTATX_EMPTY);
+ 

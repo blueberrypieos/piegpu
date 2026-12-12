@@ -1,0 +1,77 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: stop unclaimed incoming channels after client modeset retirement
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Wait only for the commits of each output's own channel (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Reserve incoming live display lists (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -360,6 +361,7 @@
+ 	 */
+ 	struct drm_mm dlist_mm;
+ 	struct drm_mm_node incoming_dlists[2 * HVS_NUM_CHANNELS];
++	u32 incoming_channels;
+ 
+ 	/* Memory manager for the LBM memory used by HVS scaling. */
+ 	struct drm_mm lbm_mm;
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -8,6 +8,7 @@
+ /* Modified 2026-11-26: Release host display-list metadata after handoff (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Finish queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Reserve incoming active and pending display lists at bind (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1602,6 +1603,7 @@
+         u32 control = HVS_READ(gen6 ? SCALER6_DISPX_CTRL0(channel) : SCALER_DISPCTRLX(channel));
+         if (!(control & BIT(31)))
+             continue;
++        hvs->incoming_channels |= BIT(channel);
+         u32 heads[2] = {
+             HVS_READ(gen6 ? SCALER6_DISPX_DL(channel) : SCALER_DISPLACTX(channel)),
+             HVS_READ(gen6 ? SCALER6_DISPX_LPTRS(channel) : SCALER_DISPLISTX(channel)),
+@@ -1664,6 +1666,32 @@
+     return 0;
+ }
+ 
++void gpud_vc4_finish_takeover(void *device)
++{
++    struct drm_device *drm = device;
++    struct vc4_hvs *hvs = to_vc4_dev(drm)->hvs;
++    struct drm_crtc *crtc;
++    u32 used = 0;
++    if (!hvs || !hvs->incoming_channels)
++        return;
++    drm_modeset_lock_all(drm);
++    drm_for_each_crtc(crtc, drm) {
++        if (!crtc->state || !crtc->state->active)
++            continue;
++        unsigned int channel = to_vc4_crtc_state(crtc->state)->assigned_channel;
++        if (channel < HVS_NUM_CHANNELS)
++            used |= BIT(channel);
++    }
++    for (unsigned int channel = 0; channel < HVS_NUM_CHANNELS; channel++) {
++        if ((hvs->incoming_channels & BIT(channel)) && !(used & BIT(channel))) {
++            drm_info(drm, "stop unclaimed incoming HVS channel=%u active_CRTC_mask=%#x\n", channel, used);
++            vc4_hvs_stop_channel(hvs, channel);
++        }
++    }
++    hvs->incoming_channels = 0;
++    drm_modeset_unlock_all(drm);
++}
++
+ struct vc4_hvs *__vc4_hvs_alloc(struct vc4_dev *vc4,
+ 				void __iomem *regs,
+ 				struct platform_device *pdev)

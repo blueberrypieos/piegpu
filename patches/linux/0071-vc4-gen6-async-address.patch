@@ -1,0 +1,68 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Update both Gen6 scan-out address words in asynchronous flips
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-10
+
+--- a/drivers/gpu/drm/vc4/vc4_plane.c
++++ b/drivers/gpu/drm/vc4/vc4_plane.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2015 Broadcom
+  */
+ /* Modified 2026-11-28: Skip plane creation for absent TXP CRTCs (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-10: Update both Gen6 scan-out address words in asynchronous flips (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 plane module
+@@ -2493,6 +2494,7 @@
+ {
+ 	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state,
+ 										 plane);
++	struct vc4_dev *vc4 = to_vc4_dev(plane->dev);
+ 	struct vc4_plane_state *vc4_state, *new_vc4_state;
+ 	int idx;
+ 
+@@ -2547,6 +2549,9 @@
+ 		new_vc4_state->dlist[vc4_state->pos2_offset];
+ 	vc4_state->dlist[vc4_state->ptr0_offset[0]] =
+ 		new_vc4_state->dlist[vc4_state->ptr0_offset[0]];
++	if (vc4->gen >= VC4_GEN_6_C)
++		vc4_state->dlist[vc4_state->ptr0_offset[0] + 1] =
++			new_vc4_state->dlist[vc4_state->ptr0_offset[0] + 1];
+ 
+ 	/* Note that we can't just call vc4_plane_write_dlist()
+ 	 * because that would smash the context data that the HVS is
+@@ -2558,6 +2563,9 @@
+ 	       &vc4_state->hw_dlist[vc4_state->pos2_offset]);
+ 	writel(vc4_state->dlist[vc4_state->ptr0_offset[0]],
+ 	       &vc4_state->hw_dlist[vc4_state->ptr0_offset[0]]);
++	if (vc4->gen >= VC4_GEN_6_C)
++		writel(vc4_state->dlist[vc4_state->ptr0_offset[0] + 1],
++		       &vc4_state->hw_dlist[vc4_state->ptr0_offset[0] + 1]);
+ 
+ 	drm_dev_exit(idx);
+ }
+@@ -2592,6 +2600,12 @@
+ 	    vc4_lbm_size(plane->state) != vc4_lbm_size(new_plane_state))
+ 		return -EINVAL;
+ 
++	if (vc4->gen >= VC4_GEN_6_C &&
++	    (new_vc4_state->ptr0_offset[0] + 1 >= new_vc4_state->dlist_count ||
++	     new_vc4_state->dlist[new_vc4_state->ptr0_offset[0]] !=
++	     old_vc4_state->dlist[old_vc4_state->ptr0_offset[0]]))
++		return -EINVAL;
++
+ 	/* Only pos0, pos2 and ptr0 DWORDS can be updated in an async update
+ 	 * if anything else has changed, fallback to a sync update.
+ 	 */
+@@ -2599,6 +2613,8 @@
+ 		if (i == new_vc4_state->pos0_offset ||
+ 		    i == new_vc4_state->pos2_offset ||
+ 		    i == new_vc4_state->ptr0_offset[0] ||
++		    (vc4->gen >= VC4_GEN_6_C &&
++		     i == new_vc4_state->ptr0_offset[0] + 1) ||
+ 		    (new_vc4_state->lbm_offset &&
+ 		     i == new_vc4_state->lbm_offset))
+ 			continue;

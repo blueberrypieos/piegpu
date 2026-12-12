@@ -1,0 +1,126 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: cancel V3D jobs with session-owned state
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-27
+
+Keep cancellation state with the file until every native job retires.
+Check it before native workload callbacks start. Preserve cache drains
+before marking their completion cancelled. Keep timeout recovery independent
+so a recovered session can submit again.
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Join timeout recovery before MMU retirement and require idle native queues (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -160,6 +161,7 @@
+ 		return -ENOMEM;
+ 
+ 	v3d_priv->v3d = v3d;
++	atomic_set(&v3d_priv->gpud_cancelled, 0);
+ 	kref_init(&v3d_priv->refcount);
+ 
+ 	for (i = 0; i < V3D_MAX_QUEUES; i++) {
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -11,6 +11,7 @@
+ /* Modified 2026-11-26: Join timeout recovery before MMU retirement and require idle native queues (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Track MMU collection without releasing the active clock (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -256,6 +257,7 @@
+ 		struct mutex lock;
+ 	} perfmon;
+ 
++	atomic_t gpud_cancelled;
+ 	struct drm_sched_entity sched_entity[V3D_MAX_QUEUES];
+ 
+ 	/* Stores the GPU stats for a specific queue for this fd. */
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-26: Verify the shared MMU before every hardware queue submission (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Publish armed GPU jobs under the completion lock (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Disable queue timeouts without recovery callbacks (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -34,6 +35,13 @@
+ 
+ #define V3D_CSD_CFG012_WG_COUNT_SHIFT 16
+ 
++static bool v3d_job_cancelled(struct v3d_job *job)
++{
++	if (job->file_priv && atomic_read(&job->file_priv->gpud_cancelled))
++		dma_fence_set_error(&job->base.s_fence->finished, -ECANCELED);
++	return job->base.s_fence->finished.error != 0;
++}
++
+ static struct v3d_job *
+ to_v3d_job(struct drm_sched_job *sched_job)
+ {
+@@ -228,7 +236,7 @@
+ 	struct dma_fence *fence;
+ 	unsigned long irqflags;
+ 
+-	if (unlikely(job->base.base.s_fence->finished.error)) {
++	if (unlikely(v3d_job_cancelled(&job->base))) {
+ 		v3d_job_set_active(v3d, V3D_BIN, NULL, NULL);
+ 		return NULL;
+ 	}
+@@ -285,7 +293,7 @@
+ 	struct drm_device *dev = &v3d->drm;
+ 	struct dma_fence *fence;
+ 
+-	if (unlikely(job->base.base.s_fence->finished.error)) {
++	if (unlikely(v3d_job_cancelled(&job->base))) {
+ 		v3d_job_set_active(v3d, V3D_RENDER, NULL, NULL);
+ 		return NULL;
+ 	}
+@@ -332,7 +340,7 @@
+ 	struct drm_device *dev = &v3d->drm;
+ 	struct dma_fence *fence;
+ 
+-	if (unlikely(job->base.base.s_fence->finished.error)) {
++	if (unlikely(v3d_job_cancelled(&job->base))) {
+ 		v3d_job_set_active(v3d, V3D_TFU, NULL, NULL);
+ 		return NULL;
+ 	}
+@@ -379,7 +387,7 @@
+ 	struct dma_fence *fence;
+ 	int i, csd_cfg0_reg;
+ 
+-	if (unlikely(job->base.base.s_fence->finished.error)) {
++	if (unlikely(v3d_job_cancelled(&job->base))) {
+ 		v3d_job_set_active(v3d, V3D_CSD, NULL, NULL);
+ 		return NULL;
+ 	}
+@@ -727,7 +735,7 @@
+ 	struct v3d_cpu_job *job = to_cpu_job(sched_job);
+ 	struct v3d_dev *v3d = job->base.v3d;
+ 
+-	if (unlikely(job->base.base.s_fence->finished.error))
++	if (unlikely(v3d_job_cancelled(&job->base)))
+ 		return NULL;
+ 
+ 	if (job->job_type >= ARRAY_SIZE(cpu_job_function)) {
+@@ -761,6 +769,7 @@
+ 	v3d_clean_caches(v3d);
+ 
+ 	v3d_job_update_stats(job, V3D_CACHE_CLEAN);
++	v3d_job_cancelled(job);
+ 
+ 	/* Synchronous operation, so no fence to wait on. */
+ 	return NULL;

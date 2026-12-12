@@ -1,0 +1,199 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: acknowledge HVS channel flags and count short-frame interrupts
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -10,6 +10,7 @@
+ /* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Cancel abandoned flip events (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Count HVS interrupt causes (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Expose atomic HVS interrupt counts (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -365,7 +366,8 @@
+ 	struct drm_mm dlist_mm;
+ 	struct drm_mm_node incoming_dlists[2 * HVS_NUM_CHANNELS];
+ 	u32 incoming_channels;
+-	u64 irq_calls, irq_unhandled, irq_eof[HVS_NUM_CHANNELS];
++	atomic64_t irq_calls, irq_unhandled;
++	atomic64_t irq_eof[HVS_NUM_CHANNELS], irq_short_frame[HVS_NUM_CHANNELS];
+ 	u32 irq_first_status, irq_first_control, irq_status_seen;
+ 
+ 	/* Memory manager for the LBM memory used by HVS scaling. */
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -15,6 +15,7 @@
+ /* Modified 2026-11-26: Mask inherited sources and acknowledge every latched interrupt cause (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Enable channel interrupts only while EOF retirement is armed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Fail display-list allocation without reclaiming unretired lists (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Acknowledge channel flags and count short-frame interrupts (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -32,6 +33,7 @@
+  * each CRTC.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include "gpud.h"
+ #include <linux/clk.h>
+@@ -1462,6 +1464,38 @@
+ 	DRM_DEV_ERROR(dev->dev, "HVS underrun\n");
+ }
+ 
++static void gpud_hvs_clear_interrupts(struct vc4_hvs *hvs, u32 status)
++{
++	u32 pending = status & (SCALER_DISPSTAT_IRQMASK(0) |
++		SCALER_DISPSTAT_IRQMASK(1) | SCALER_DISPSTAT_IRQMASK(2) |
++		SCALER_DISPSTAT_IRQSCL);
++
++	if (pending)
++		HVS_WRITE(SCALER_DISPSTAT, pending);
++}
++
++int gpud_vc4_hvs_irq_stats(void *device, struct gpud_hvs_irqs *stats)
++{
++	struct drm_device *drm = device;
++	struct vc4_hvs *hvs;
++	unsigned int channel;
++
++	if (!device || !stats)
++		return -EINVAL;
++	*stats = (struct gpud_hvs_irqs){0};
++	hvs = to_vc4_dev(drm)->hvs;
++	if (!hvs)
++		return -ENODEV;
++
++	stats->calls = atomic64_read(&hvs->irq_calls);
++	stats->unhandled = atomic64_read(&hvs->irq_unhandled);
++	for (channel = 0; channel < HVS_NUM_CHANNELS; channel++) {
++		stats->eof += atomic64_read(&hvs->irq_eof[channel]);
++		stats->short_frames += atomic64_read(&hvs->irq_short_frame[channel]);
++	}
++	return 0;
++}
++
+ static void gpud_hvs_mask_interrupts(struct vc4_hvs *hvs)
+ {
+ 	struct vc4_dev *vc4 = hvs->vc4;
+@@ -1481,7 +1515,7 @@
+ 	drm_info(&vc4->base, "HVS IRQ mask control=%#x status=%#x disabled_bits=%#x\n",
+ 		 control, HVS_READ(SCALER_DISPSTAT), control & mask);
+ 	HVS_WRITE(SCALER_DISPCTRL, control & ~mask);
+-	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_IRQSCL);
++	gpud_hvs_clear_interrupts(hvs, ~0U);
+ }
+ 
+ static irqreturn_t vc4_hvs_irq_handler(int irq, void *data)
+@@ -1510,11 +1544,11 @@
+ 
+ 	status = HVS_READ(SCALER_DISPSTAT);
+ 	control = HVS_READ(SCALER_DISPCTRL);
+-	if (!hvs->irq_calls) {
++	if (!atomic64_read(&hvs->irq_calls)) {
+ 		hvs->irq_first_status = status;
+ 		hvs->irq_first_control = control;
+ 	}
+-	hvs->irq_calls++;
++	atomic64_inc(&hvs->irq_calls);
+ 	hvs->irq_status_seen |= status;
+ 
+ 	for (channel = 0; channel < SCALER_CHANNELS_COUNT; channel++) {
+@@ -1533,16 +1567,21 @@
+ 			atomic_inc(&vc4->underrun);
+ 		}
+ 
++		if (status & SCALER_DISPSTAT_ESFRAME(channel)) {
++			atomic64_inc(&hvs->irq_short_frame[channel]);
++			irqret = IRQ_HANDLED;
++		}
++
+ 		if (status & SCALER_DISPSTAT_EOF(channel)) {
+-			hvs->irq_eof[channel]++;
++			atomic64_inc(&hvs->irq_eof[channel]);
+ 			vc4_hvs_schedule_dlist_sweep(hvs, channel);
+ 			irqret = IRQ_HANDLED;
+ 		}
+ 	}
+ 
+ 	if (irqret == IRQ_NONE)
+-		hvs->irq_unhandled++;
+-	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_IRQSCL);
++		atomic64_inc(&hvs->irq_unhandled);
++	gpud_hvs_clear_interrupts(hvs, status);
+ 
+ 	return irqret;
+ }
+@@ -1554,6 +1593,7 @@
+ 	struct vc4_hvs *hvs = vc4->hvs;
+ 	unsigned int i;
+ 
++	atomic64_inc(&hvs->irq_calls);
+ 	for (i = 0; i < HVS_NUM_CHANNELS; i++) {
+ 		if (!hvs->eof_irq[i].enabled)
+ 			continue;
+@@ -1570,10 +1610,12 @@
+ 				  HVS_READ(SCALER6_DISPX_CTRL1(i)) &
+ 				  ~SCALER6_DISPX_CTRL1_BGENB);
+ 
++		atomic64_inc(&hvs->irq_eof[i]);
+ 		vc4_hvs_schedule_dlist_sweep(hvs, i);
+ 		return IRQ_HANDLED;
+ 	}
+ 
++	atomic64_inc(&hvs->irq_unhandled);
+ 	return IRQ_NONE;
+ }
+ 
+@@ -1731,6 +1773,12 @@
+ 	hvs->pdev = pdev;
+ 
+ 	spin_lock_init(&hvs->mm_lock);
++	atomic64_set(&hvs->irq_calls, 0);
++	atomic64_set(&hvs->irq_unhandled, 0);
++	for (i = 0; i < HVS_NUM_CHANNELS; i++) {
++		atomic64_set(&hvs->irq_eof[i], 0);
++		atomic64_set(&hvs->irq_short_frame[i], 0);
++	}
+ 
+ 	switch (vc4->gen) {
+ 	case VC4_GEN_4:
+@@ -1868,10 +1916,7 @@
+ 	HVS_WRITE(SCALER_DISPDITHER,
+ 		  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+ 
+-
+-	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_EUFLOW(0) |
+-				   SCALER_DISPSTAT_EUFLOW(1) |
+-				   SCALER_DISPSTAT_EUFLOW(2));
++	gpud_hvs_clear_interrupts(hvs, ~0U);
+ 
+ 	dispctrl = HVS_READ(SCALER_DISPCTRL);
+ 	dispctrl &= ~(SCALER_DISPCTRL_DISPEIRQ(0) |
+@@ -2413,10 +2458,16 @@
+ 	if (vc4->gen < VC4_GEN_6_C) {
+ 		gpud_hvs_mask_interrupts(hvs);
+ 		synchronize_irq(platform_get_irq(to_platform_device(dev), 0));
+-		drm_info(drm, "HVS IRQ causes calls=%llu unhandled=%llu first_control=%#x first_status=%#x status_seen=%#x eof0=%llu eof1=%llu eof2=%llu\n",
+-			 hvs->irq_calls, hvs->irq_unhandled, hvs->irq_first_control,
++		drm_info(drm, "HVS IRQ causes calls=%llu unhandled=%llu first_control=%#x first_status=%#x status_seen=%#x eof0=%llu eof1=%llu eof2=%llu short_frame0=%llu short_frame1=%llu short_frame2=%llu\n",
++			 (u64)atomic64_read(&hvs->irq_calls),
++			 (u64)atomic64_read(&hvs->irq_unhandled), hvs->irq_first_control,
+ 			 hvs->irq_first_status, hvs->irq_status_seen,
+-			 hvs->irq_eof[0], hvs->irq_eof[1], hvs->irq_eof[2]);
++			 (u64)atomic64_read(&hvs->irq_eof[0]),
++			 (u64)atomic64_read(&hvs->irq_eof[1]),
++			 (u64)atomic64_read(&hvs->irq_eof[2]),
++			 (u64)atomic64_read(&hvs->irq_short_frame[0]),
++			 (u64)atomic64_read(&hvs->irq_short_frame[1]),
++			 (u64)atomic64_read(&hvs->irq_short_frame[2]));
+ 	}
+ 	cancel_work_sync(&hvs->free_dlist_work);
+ 	spin_lock_irqsave(&hvs->mm_lock, flags);

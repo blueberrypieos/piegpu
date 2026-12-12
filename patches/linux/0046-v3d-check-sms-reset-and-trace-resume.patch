@@ -1,0 +1,155 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: stop on SMS reset failure and trace MMU and resume phases
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-26: Initialize MMU validation locking and report validation counts (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Serialize verified GPU cache drains (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -107,17 +108,23 @@
+ void
+ v3d_reset_sms(struct v3d_dev *v3d)
+ {
+-	if (v3d->ver < V3D_GEN_71)
+-		return;
+-
+-	V3D_SMS_WRITE(V3D_SMS_REE_CS, V3D_SET_FIELD(0x4, V3D_SMS_STATE));
+-
+-	if (wait_for(!(V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_REE_CS),
+-				     V3D_SMS_STATE) == V3D_SMS_ISOLATING_FOR_RESET) &&
+-		     !(V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_REE_CS),
+-				     V3D_SMS_STATE) == V3D_SMS_RESETTING), 100)) {
+-		DRM_ERROR("Failed to wait for SMS reset\n");
+-	}
++    if (v3d->ver < V3D_GEN_71)
++        return;
++    gpud_phase("gpu.sms.reset.write", v3d->ver, 4);
++    V3D_SMS_WRITE(V3D_SMS_REE_CS, V3D_SET_FIELD(0x4, V3D_SMS_STATE));
++    gpud_phase("gpu.sms.reset.wait.begin", v3d->ver, 0);
++    int ret = wait_for(!(V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_REE_CS),
++                                    V3D_SMS_STATE) == V3D_SMS_ISOLATING_FOR_RESET) &&
++                       !(V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_REE_CS),
++                                      V3D_SMS_STATE) == V3D_SMS_RESETTING), 100);
++    gpud_phase("gpu.sms.reset.wait.end", v3d->ver, ret);
++    if (ret) {
++        u32 control = V3D_SMS_READ(V3D_SMS_REE_CS);
++        dev_err(v3d->drm.dev, "GPU SMS reset control=%#x state=%u expected not=%u,%u result=%d expected=0\n",
++                control, V3D_GET_FIELD(control, V3D_SMS_STATE),
++                V3D_SMS_ISOLATING_FOR_RESET, V3D_SMS_RESETTING, ret);
++        panic("GPU SMS reset failed before MMU restoration; backing retained");
++    }
+ }
+ 
+ void
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-26: Verify DMA ownership, serialize PTE updates and require completed flushes (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Verify DMA reach and exact encoded PTE address round-trips (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -141,23 +142,27 @@
+ {
+ 	int ret;
+ 
++	gpud_phase("gpu.mmu.cache.flush.begin", v3d->ver, 0);
+ 	mb();
+ 	V3D_WRITE(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSH |
+ 		  V3D_MMUC_CONTROL_ENABLE);
+ 
+ 	ret = wait_for(!(V3D_READ(V3D_MMUC_CONTROL) &
+ 			 V3D_MMUC_CONTROL_FLUSHING), 100);
++	gpud_phase("gpu.mmu.cache.flush.end", v3d->ver, ret);
+ 	if (ret) {
+ 		dev_err(v3d->drm.dev, "MMUC flush control=%#x mask=%#x expected=0 result=%d expected=0\n",
+                         V3D_READ(V3D_MMUC_CONTROL), V3D_MMUC_CONTROL_FLUSHING, ret);
+ 		return ret;
+ 	}
+ 
++	gpud_phase("gpu.mmu.tlb.clear.begin", v3d->ver, 0);
+ 	V3D_WRITE(V3D_MMU_CTL, V3D_READ(V3D_MMU_CTL) |
+ 		  V3D_MMU_CTL_TLB_CLEAR);
+ 
+ 	ret = wait_for(!(V3D_READ(V3D_MMU_CTL) &
+ 			 V3D_MMU_CTL_TLB_CLEARING), 100);
++	gpud_phase("gpu.mmu.tlb.clear.end", v3d->ver, ret);
+ 	if (ret)
+ 		dev_err(v3d->drm.dev, "MMU TLB control=%#x mask=%#x expected=0 result=%d expected=0\n",
+                         V3D_READ(V3D_MMU_CTL), V3D_MMU_CTL_TLB_CLEARING, ret);
+--- a/drivers/gpu/drm/v3d/v3d_power.c
++++ b/drivers/gpu/drm/v3d/v3d_power.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2026 Raspberry Pi */
+ /* Modified 2026-11-28: Track whether V3D is powered without runtime PM (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/clk.h>
+ 
+@@ -21,7 +22,9 @@
+ 
+ 	if (wait_for((V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_TEE_CS),
+ 				    V3D_SMS_STATE) == V3D_SMS_IDLE), 100)) {
+-		drm_err(&v3d->drm, "Failed to power up SMS\n");
++		u32 control = V3D_SMS_READ(V3D_SMS_TEE_CS);
++		drm_err(&v3d->drm, "GPU SMS resume control=%#x state=%u expected=%u result=%d expected=0\n",
++			control, V3D_GET_FIELD(control, V3D_SMS_STATE), V3D_SMS_IDLE, -ETIMEDOUT);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -40,7 +43,9 @@
+ 
+ 	if (wait_for((V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_TEE_CS),
+ 				    V3D_SMS_STATE) == V3D_SMS_POWER_OFF_STATE), 100)) {
+-		drm_err(&v3d->drm, "Failed to power off SMS\n");
++		u32 control = V3D_SMS_READ(V3D_SMS_TEE_CS);
++		drm_err(&v3d->drm, "GPU SMS suspend control=%#x state=%u expected=%u result=%d expected=0\n",
++			control, V3D_GET_FIELD(control, V3D_SMS_STATE), V3D_SMS_POWER_OFF_STATE, -ETIMEDOUT);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -106,19 +111,30 @@
+ 	if (ret)
+ 		return ret;
+ 
++	gpud_phase("gpu.sms.resume.begin", v3d->ver, 0);
+ 	ret = v3d_resume_sms(v3d);
++	gpud_phase("gpu.sms.resume.end", v3d->ver, ret);
+ 	if (ret) {
+ 		clk_disable_unprepare(v3d->clk);
+ 		return ret;
+ 	}
+ 
++	gpud_phase("gpu.hw.init.begin", v3d->ver, 0);
+ 	v3d_init_hw_state(v3d);
+-	v3d_mmu_set_page_table(v3d);
++	gpud_phase("gpu.hw.init.end", v3d->ver, 0);
++	gpud_phase("gpu.mmu.setup.begin", v3d->ver, 0);
++	ret = v3d_mmu_set_page_table(v3d);
++	gpud_phase("gpu.mmu.setup.end", v3d->ver, ret);
++	if (ret) panic("GPU MMU resume result=%d expected=0; backing retained", ret);
+ 	mutex_lock(&v3d->power_lock);
+ 	WRITE_ONCE(v3d->powered, true);
+ 	mutex_unlock(&v3d->power_lock);
++	gpud_phase("gpu.irq.enable.begin", v3d->ver, 0);
+ 	v3d_irq_enable(v3d);
++	gpud_phase("gpu.irq.enable.end", v3d->ver, 0);
++	gpud_phase("gpu.perfmon.resume.begin", v3d->ver, 0);
+ 	v3d_perfmon_resume(v3d);
++	gpud_phase("gpu.perfmon.resume.end", v3d->ver, 0);
+ 
+ 	return 0;
+ }

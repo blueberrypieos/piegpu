@@ -1,0 +1,32 @@
+SPDX-License-Identifier: BSD-2-Clause AND MIT
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Use the whole retained console canvas when no output spans both maximum
+dimensions. This lets the console snapshot verify a plane for mixed orientations.
+
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -6,7 +6,11 @@
+  *   Jesse Barnes <jesse.barnes@intel.com>
+  * Copyright (c) 2007 Dave Airlie <airlied@linux.ie>
+  */
++/* Modified 2026-11-28: Use the whole retained console canvas when no output spans both maximum dimensions (MIT). */
+ 
++
++#include "gpud.h"
++#include <drm/drm_framebuffer.h>
+ #include "drm/drm_modeset_lock.h"
+ 
+ #include <linux/export.h>
+@@ -1085,6 +1089,11 @@
+ 		ret = __drm_atomic_helper_set_config(mode_set, state);
+ 		if (ret != 0)
+ 			goto out_state;
++        if (mode_set->mode && mode_set->fb && gpud_console_full_canvas(client)) {
++            struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, primary);
++            plane_state->src_w = mode_set->fb->width << 16;
++            plane_state->src_h = mode_set->fb->height << 16;
++        }
+ 
+ 		/*
+ 		 * __drm_atomic_helper_set_config() sets active when a

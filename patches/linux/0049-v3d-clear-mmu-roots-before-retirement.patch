@@ -1,0 +1,41 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: clear and verify MMU roots before retiring GPU backing
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-27
+
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Clear and verify MMU addresses before retiring backing (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -217,7 +218,21 @@
+         result = -EIO;
+         goto finished;
+     }
+-    gpud_gpu_mmu_disabled();
++    gpud_phase("gpu.mmu.roots.clear.begin", 0, 0);
++    V3D_WRITE(V3D_MMU_PT_PA_BASE, 0);
++    V3D_WRITE(V3D_MMU_ILLEGAL_ADDR, 0);
++    mb();
++    u32 table = V3D_READ(V3D_MMU_PT_PA_BASE);
++    u32 scratch = V3D_READ(V3D_MMU_ILLEGAL_ADDR);
++    result = lkpi_darwin_io_status();
++    gpud_phase("gpu.mmu.roots.readback", table, scratch);
++    if (result || table || scratch) {
++        dev_err(v3d->drm.dev, "GPU MMU roots table=%#x scratch=%#x expected=0,0 read_valid=%u expected=1 result=%d expected=0\n",
++                table, scratch, !result, result);
++        result = result ?: -EIO;
++    }
++    gpud_phase("gpu.mmu.roots.clear.end", 0, result);
++    if (!result) gpud_gpu_mmu_disabled();
+ finished:
+     if (result) lkpi_darwin_io_fail(result);
+     mutex_unlock(&v3d->mmu_lock);

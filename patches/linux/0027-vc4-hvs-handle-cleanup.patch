@@ -1,0 +1,33 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: release HVS handle allocator storage at unbind
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -9,6 +9,7 @@
+ /* Modified 2026-11-26: Finish queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Reserve incoming active and pending display lists at bind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Release the handle allocators at unbind (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -2406,6 +2407,14 @@
+ 	drm_mm_for_each_node_safe(node, next, &vc4->hvs->lbm_mm)
+ 		drm_mm_remove_node(node);
+ 	drm_mm_takedown(&vc4->hvs->lbm_mm);
++	ida_destroy(&hvs->lbm_handles);
++
++	if (vc4->gen >= VC4_GEN_6_C) {
++		drm_mm_for_each_node_safe(node, next, &hvs->upm_mm)
++			drm_mm_remove_node(node);
++		drm_mm_takedown(&hvs->upm_mm);
++		ida_destroy(&hvs->upm_handles);
++	}
+ 
+ 	/* we no longer require a minimum clock rate */
+ 	clk_set_min_rate(hvs->disp_clk, 0);

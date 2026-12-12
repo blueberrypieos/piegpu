@@ -1,0 +1,265 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4: one output's commits no longer wait for another's. Every commit's
+tail waited for the last commit of each HVS channel in use (the HVS
+state's pending_commit, hw_done and flip_done), so that commits sharing
+the HVS's state run in order. That is needed when a commit changes what
+the channels share, and costs nothing between two outputs that only
+flip, but a commit on one output also waited for the other output's
+last commit to reach its vblank, and that one waits first for the GPU
+work its buffers wait for (implicit fences): a page flip on HDMI-A-2,
+from a client that renders nothing, ran at the rate of HDMI-A-1's flips
+behind V3D jobs (Blueberry Pie OS's measurement, flips of dumb buffers
+on one output against flips each behind V3D TFU jobs on the other: 60 a
+second alone, 15, 10 and 5.5 with HDMI-A-1 at those rates on the
+Pi 500+; 30 and 20 on the Pi 4).
+
+Now a commit that changes what the channels share (vc4_atomic_hvs_shared:
+a modeset or a channel's muxing, the CTM, or the BCM2711's core clock
+rate) waits for every channel's last commit, as before; any other (page
+flips, plane updates) waits only for its own channels' last commits, as
+the DRM core orders a CRTC's commits anyway. Every commit also waits
+for the last commit that changed what the channels share (each of its
+CRTCs' commits, the HVS state's shared_commits), so that a page flip
+never overtakes a modeset, muxing or clock change still in flight, and
+an output that takes a channel waits for the commit that freed it. So
+that the next commit's tail sees each channel's last commit even when
+the commits between did not wait for it, the HVS state carries the
+pending_commit and shared_commits entries on when it is duplicated (each
+state holds a reference to each; before, a duplicate started without
+them and each commit waited for all, which ordered them anyway). And
+the tail no longer reads its new HVS state: once the next commit is
+swapped in, that state is the next commit's, freed when it is done,
+which a flip on another channel now can be before this tail ends (a
+commit behind the GPU's work); setup puts what the tail needs (whether
+the commit is shared, its new core clock rate) in the old state, which
+the commit owns.
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -4,6 +4,7 @@
+  */
+ /* Modified 2026-11-28: Let the process driver choose the TXP match table (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Wait only for the commits of each output's own channel (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -395,6 +396,8 @@
+ 
+ #define HVS_UBM_WORD_SIZE 256
+ 
++#define VC4_HVS_SHARED_COMMITS 8
++
+ struct vc4_hvs_state {
+ 	struct drm_private_state base;
+ 	unsigned long core_clock_rate;
+@@ -404,6 +407,13 @@
+ 		unsigned long fifo_load;
+ 		struct drm_crtc_commit *pending_commit;
+ 	} fifo_state[HVS_NUM_CHANNELS];
++
++
++	struct drm_crtc_commit *shared_commits[VC4_HVS_SHARED_COMMITS];
++
++
++	bool next_shared;
++	unsigned long next_core_clock_rate;
+ };
+ 
+ #define to_vc4_hvs_state(_state)				\
+--- a/drivers/gpu/drm/vc4/vc4_kms.c
++++ b/drivers/gpu/drm/vc4/vc4_kms.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2015 Broadcom
+  */
+ /* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Wait only for the commits of each output's own channel (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 KMS
+@@ -422,17 +423,21 @@
+ 	struct drm_device *dev = state->dev;
+ 	struct vc4_dev *vc4 = to_vc4_dev(dev);
+ 	struct vc4_hvs *hvs = vc4->hvs;
+-	struct vc4_hvs_state *new_hvs_state;
+ 	struct vc4_hvs_state *old_hvs_state;
+-	unsigned int channel;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	unsigned int channel, own = 0;
++	unsigned long new_core_clock_rate;
++	bool shared;
++	int i;
+ 
+ 	old_hvs_state = vc4_hvs_get_old_global_state(state);
+ 	if (WARN_ON(IS_ERR(old_hvs_state)))
+ 		return;
+ 
+-	new_hvs_state = vc4_hvs_get_new_global_state(state);
+-	if (WARN_ON(IS_ERR(new_hvs_state)))
+-		return;
++
++	shared = old_hvs_state->next_shared;
++	new_core_clock_rate = old_hvs_state->next_core_clock_rate;
+ 
+ 	if (0 && vc4->gen < VC4_GEN_6_C) {
+ 		struct drm_crtc_state *new_crtc_state;
+@@ -451,6 +456,18 @@
+ 		}
+ 	}
+ 
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		unsigned int ch = to_vc4_crtc_state(crtc_state)->assigned_channel;
++
++		if (ch != VC4_HVS_CHANNEL_DISABLED)
++			own |= BIT(ch);
++	}
++
++	for (i = 0; i < VC4_HVS_SHARED_COMMITS; i++)
++		if (drm_crtc_commit_wait(old_hvs_state->shared_commits[i]))
++			drm_err(dev, "Timed out waiting for commit\n");
++
+ 	for (channel = 0; channel < HVS_NUM_CHANNELS; channel++) {
+ 		struct drm_crtc_commit *commit;
+ 		int ret;
+@@ -462,6 +479,9 @@
+ 		if (!commit)
+ 			continue;
+ 
++		if (!shared && !(own & BIT(channel)))
++			continue;
++
+ 		ret = drm_crtc_commit_wait(commit);
+ 		if (ret)
+ 			drm_err(dev, "Timed out waiting for commit\n");
+@@ -472,7 +492,7 @@
+ 
+ 	if (vc4->gen == VC4_GEN_5 && !vc4->firmware_kms) {
+ 		unsigned long state_rate = max(old_hvs_state->core_clock_rate,
+-					       new_hvs_state->core_clock_rate);
++					       new_core_clock_rate);
+ 		unsigned long core_rate = min_t(unsigned long, state_rate,
+ 						hvs->max_core_rate);
+ 
+@@ -526,7 +546,7 @@
+ 	if (vc4->gen == VC4_GEN_5 && !vc4->firmware_kms) {
+ 		unsigned long core_rate = min_t(unsigned long,
+ 						hvs->max_core_rate,
+-						new_hvs_state->core_clock_rate);
++						new_core_clock_rate);
+ 
+ 		/*
+ 		 * Request a clock rate based on the current HVS
+@@ -536,14 +556,39 @@
+ 	}
+ }
+ 
++
++static bool vc4_atomic_hvs_shared(struct drm_atomic_state *state,
++				  const struct vc4_hvs_state *old_hvs_state,
++				  const struct vc4_hvs_state *new_hvs_state)
++{
++	struct vc4_dev *vc4 = to_vc4_dev(state->dev);
++	struct drm_private_state *priv_state;
++	struct drm_crtc_state *crtc_state;
++	struct drm_private_obj *obj;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++		if (drm_atomic_crtc_needs_modeset(crtc_state) ||
++		    to_vc4_crtc_state(crtc_state)->update_muxing)
++			return true;
++
++	for_each_new_private_obj_in_state(state, obj, priv_state, i)
++		if (obj == &vc4->ctm_manager)
++			return true;
++
++	return vc4->gen == VC4_GEN_5 && !vc4->firmware_kms &&
++	       old_hvs_state->core_clock_rate != new_hvs_state->core_clock_rate;
++}
++
+ static int vc4_atomic_commit_setup(struct drm_atomic_state *state)
+ {
+ 	struct drm_device *dev = state->dev;
+ 	struct vc4_dev *vc4 = to_vc4_dev(dev);
+ 	struct drm_crtc_state *crtc_state;
+-	struct vc4_hvs_state *hvs_state;
++	struct vc4_hvs_state *hvs_state, *old_hvs_state;
+ 	struct drm_crtc *crtc;
+-	unsigned int i;
++	unsigned int i, n = 0;
+ 
+ 	/* We know for sure we don't want an async update here. Set
+ 	 * state->legacy_cursor_update to false to prevent
+@@ -557,6 +602,29 @@
+ 	if (WARN_ON(IS_ERR(hvs_state)))
+ 		return PTR_ERR(hvs_state);
+ 
++	old_hvs_state = vc4_hvs_get_old_global_state(state);
++	if (WARN_ON(IS_ERR(old_hvs_state)))
++		return PTR_ERR(old_hvs_state);
++
++	old_hvs_state->next_shared = vc4_atomic_hvs_shared(state, old_hvs_state, hvs_state);
++	old_hvs_state->next_core_clock_rate = hvs_state->core_clock_rate;
++	if (old_hvs_state->next_shared) {
++		for (i = 0; i < VC4_HVS_SHARED_COMMITS; i++) {
++			if (hvs_state->shared_commits[i])
++				drm_crtc_commit_put(hvs_state->shared_commits[i]);
++			hvs_state->shared_commits[i] = NULL;
++		}
++
++		for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++			if (!crtc_state->commit)
++				continue;
++			if (WARN_ON(n == VC4_HVS_SHARED_COMMITS))
++				break;
++			hvs_state->shared_commits[n++] =
++				drm_crtc_commit_get(crtc_state->commit);
++		}
++	}
++
+ 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+ 		struct vc4_crtc_state *vc4_crtc_state =
+ 			to_vc4_crtc_state(crtc_state);
+@@ -569,6 +637,8 @@
+ 		if (!hvs_state->fifo_state[channel].in_use)
+ 			continue;
+ 
++		if (hvs_state->fifo_state[channel].pending_commit)
++			drm_crtc_commit_put(hvs_state->fifo_state[channel].pending_commit);
+ 		hvs_state->fifo_state[channel].pending_commit =
+ 			drm_crtc_commit_get(crtc_state->commit);
+ 	}
+@@ -817,8 +887,17 @@
+ 	for (i = 0; i < HVS_NUM_CHANNELS; i++) {
+ 		state->fifo_state[i].in_use = old_state->fifo_state[i].in_use;
+ 		state->fifo_state[i].fifo_load = old_state->fifo_state[i].fifo_load;
++
++		if (old_state->fifo_state[i].pending_commit)
++			state->fifo_state[i].pending_commit =
++				drm_crtc_commit_get(old_state->fifo_state[i].pending_commit);
+ 	}
+ 
++	for (i = 0; i < VC4_HVS_SHARED_COMMITS; i++)
++		if (old_state->shared_commits[i])
++			state->shared_commits[i] =
++				drm_crtc_commit_get(old_state->shared_commits[i]);
++
+ 	state->core_clock_rate = old_state->core_clock_rate;
+ 
+ 	return &state->base;
+@@ -837,6 +916,10 @@
+ 		drm_crtc_commit_put(hvs_state->fifo_state[i].pending_commit);
+ 	}
+ 
++	for (i = 0; i < VC4_HVS_SHARED_COMMITS; i++)
++		if (hvs_state->shared_commits[i])
++			drm_crtc_commit_put(hvs_state->shared_commits[i]);
++
+ 	kfree(hvs_state);
+ }
+ 

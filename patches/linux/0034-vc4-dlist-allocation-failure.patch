@@ -1,0 +1,57 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: fail display-list allocation without reclaiming unretired lists
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -14,6 +14,7 @@
+ /* Modified 2026-11-26: Release abandoned flip events (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Mask inherited sources and acknowledge every latched interrupt cause (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Enable channel interrupts only while EOF retirement is armed (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Fail display-list allocation without reclaiming unretired lists (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -614,7 +615,6 @@
+ 	struct vc4_dev *vc4 = hvs->vc4;
+ 	struct drm_device *dev = &vc4->base;
+ 	struct vc4_hvs_dlist_allocation *alloc;
+-	struct vc4_hvs_dlist_allocation *cur, *next;
+ 	unsigned long flags;
+ 	int ret;
+ 
+@@ -633,26 +633,10 @@
+ 	spin_unlock_irqrestore(&hvs->mm_lock, flags);
+ 
+ 	if (ret) {
+-		drm_err(dev, "Failed to allocate DLIST entry. Requested size=%zu. ret=%d. DISPCTRL is %08x\n",
+-			dlist_count, ret, HVS_READ(SCALER_DISPCTRL));
+-
+-		/* This should never happen as stale entries should get released
+-		 * as the frame counter interrupt triggers.
+-		 * However we've seen this fail for reasons currently unknown.
+-		 * Free all stale entries now so we should be able to complete
+-		 * this allocation.
+-		 */
+-		spin_lock_irqsave(&hvs->mm_lock, flags);
+-		list_for_each_entry_safe(cur, next, &hvs->stale_dlist_entries, node) {
+-			vc4_hvs_free_dlist_entry_locked(hvs, cur);
+-		}
+-
+-		ret = drm_mm_insert_node(&hvs->dlist_mm, &alloc->mm_node,
+-					 dlist_count);
+-		spin_unlock_irqrestore(&hvs->mm_lock, flags);
+-
+-		if (ret)
+-			return ERR_PTR(ret);
++		drm_err(dev, "display-list allocation channel=%u words=%zu result=%d expected=0; unretired lists retained\n",
++			channel, dlist_count, ret);
++		kfree(alloc);
++		return ERR_PTR(ret);
+ 	}
+ 
+ 	alloc->channel = channel;

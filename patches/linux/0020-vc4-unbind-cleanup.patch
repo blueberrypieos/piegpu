@@ -1,0 +1,57 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: finish vblank and queued display-list cleanup before unbind
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -5,6 +5,7 @@
+  */
+ /* Modified 2026-11-28: Turn the outputs off before the device is unplugged (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release process state while retaining console scan-out (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Finish vblank and queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom VC4 Graphics Driver
+@@ -449,6 +450,9 @@
+ 
+     if (gpud_preserve_scanout()) {
+         struct drm_plane *plane;
++        struct drm_crtc *crtc;
++        drm_for_each_crtc(crtc, drm)
++            drm_crtc_vblank_off(crtc);
+         drm_dev_unplug(drm);
+         gpud_interrupt_quiesce();
+         flush_workqueue(system_unbound_wq);
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-28: Check the channel FIFO before its reset as well as after (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep process IRQ underrun accounting without the kernel diagnostic getter (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release host display-list metadata after handoff (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Finish queued display-list cleanup before unbind (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -2271,6 +2272,18 @@
+ 	struct vc4_dev *vc4 = to_vc4_dev(drm);
+ 	struct vc4_hvs *hvs = vc4->hvs;
+ 	struct drm_mm_node *node, *next;
++	struct vc4_hvs_dlist_allocation *entry, *entry_next;
++	unsigned long flags;
++	unsigned int released = 0;
++
++	cancel_work_sync(&hvs->free_dlist_work);
++	spin_lock_irqsave(&hvs->mm_lock, flags);
++	list_for_each_entry_safe(entry, entry_next, &hvs->stale_dlist_entries, node) {
++		vc4_hvs_free_dlist_entry_locked(hvs, entry);
++		released++;
++	}
++	spin_unlock_irqrestore(&hvs->mm_lock, flags);
++	drm_info(drm, "released stale display lists=%u at unbind\n", released);
+ 
+ 	if (drm_mm_node_allocated(&vc4->hvs->mitchell_netravali_filter))
+ 		drm_mm_remove_node(&vc4->hvs->mitchell_netravali_filter);

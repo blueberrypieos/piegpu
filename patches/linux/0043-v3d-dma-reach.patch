@@ -1,0 +1,136 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: enforce the reported GPU DMA reach and verify PTE address round-trips
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Balance V3D clocks after probe failure and unbind (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Enforce the powered hardware DMA reach after MMU initialization (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D Graphics Driver
+@@ -33,6 +34,7 @@
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
++#include "gpud_gpu_address.h"
+ 
+ #define DRIVER_NAME "v3d"
+ #define DRIVER_DESC "Broadcom V3D graphics"
+@@ -411,7 +413,13 @@
+ 	}
+ 
+ 	mmu_debug = V3D_READ(V3D_MMU_DEBUG_INFO);
+-	mask = DMA_BIT_MASK(30 + V3D_GET_FIELD(mmu_debug, V3D_MMU_PA_WIDTH));
++	mask = gpud_gpu_address_mask(30 + V3D_GET_FIELD(mmu_debug, V3D_MMU_PA_WIDTH));
++	if (mask != v3d->dma_mask || 30 + V3D_GET_FIELD(mmu_debug, V3D_MMU_PA_WIDTH) != v3d->pa_bits) {
++		dev_err(dev, "GPU DMA reach changed debug=%#x expected=%#x bits=%u expected=%u mask=%#llx expected=%#llx\n",
++			mmu_debug, v3d->mmu_debug, 30 + V3D_GET_FIELD(mmu_debug, V3D_MMU_PA_WIDTH), v3d->pa_bits, mask, v3d->dma_mask);
++		ret = -EIO;
++		goto runtime_pm_put;
++	}
+ 	ret = dma_set_mask_and_coherent(dev, mask);
+ 	if (ret)
+ 		goto runtime_pm_put;
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Count imported CPU mappings per job (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Serialize verified MMU updates (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Retain the DMA reach (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -164,6 +165,8 @@
+ 	spinlock_t mm_lock;
+ 	struct mutex mmu_lock;
+ 	u64 mmu_pte_checks, mmu_job_checks;
++	u64 dma_mask;
++	u32 mmu_debug, pa_bits;
+ 
+ 
+ 	/*
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2017-2018 Broadcom */
+ /* Modified 2026-11-28: Flush the MMU only while V3D is powered (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Verify DMA ownership, serialize PTE updates and require completed flushes (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Verify DMA reach and exact encoded PTE address round-trips (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -25,6 +26,7 @@
+ #include <linux/mm.h>
+ #include <linux/dma-buf.h>
+ #include "gpud_gpu_memory.h"
++#include "gpud_gpu_address.h"
+ 
+ /* Note: All PTEs for the 64KB bigpage or 1MB superpage must be filled
+  * with the bigpage/superpage bit set.
+@@ -66,6 +68,11 @@
+                     n, logical, owner_address + seen * 4096, seen * 4096, owner_length);
+             panic("GPU MMU import offset validation failed");
+         }
++        if (!gpud_gpu_address_fits(bus, length, v3d->dma_mask)) {
++            dev_err(v3d->drm.dev, "GPU MMU reach segment=%u bus=%#llx bytes=%u mask=%#llx pa_bits=%u expected wholly reachable\n",
++                    n, bus, length, v3d->dma_mask, v3d->pa_bits);
++            panic("GPU MMU reach validation failed");
++        }
+         if (!length || (length & 4095) || (bus & 4095) || length / 4096 > pages - seen ||
+             gpud_gpu_validate_dma(logical, bus, length)) {
+             dev_err(v3d->drm.dev, "GPU MMU segment=%u logical=%#llx bus=%#llx bytes=%u seen=%llu expected_pages=%llu result=invalid expected=owned aligned coverage\n",
+@@ -76,6 +83,13 @@
+             u32 index = bo->node.start + seen + i;
+             u32 actual = READ_ONCE(v3d->pt[index]);
+             u32 expected = V3D_PTE_WRITEABLE | V3D_PTE_VALID | ((bus >> 12) + i);
++            u64 address = bus + (u64)i * 4096;
++            u64 decoded = gpud_gpu_pte_address(mapped ? actual : expected);
++            if (decoded != address) {
++                dev_err(v3d->drm.dev, "GPU MMU round-trip index=%u PTE=%#x decoded=%#llx expected=%#llx mask=%#llx\n",
++                        index, mapped ? actual : expected, decoded, address, v3d->dma_mask);
++                panic("GPU MMU encoded address validation failed");
++            }
+             u32 groups = V3D_PTE_SUPERPAGE | V3D_PTE_BIGPAGE;
+             u32 group_pages = (actual & V3D_PTE_SUPERPAGE) ? 256 : (actual & V3D_PTE_BIGPAGE) ? 16 : 1;
+             u32 first = index & ~(group_pages - 1);
+@@ -194,9 +208,31 @@
+ int v3d_mmu_set_page_table(struct v3d_dev *v3d)
+ {
+     mutex_lock(&v3d->mmu_lock);
++    u32 debug = V3D_READ(V3D_MMU_DEBUG_INFO);
++    u32 bits = 30 + V3D_GET_FIELD(debug, V3D_MMU_PA_WIDTH);
++    u64 mask = gpud_gpu_address_mask(bits);
++    if (v3d->pa_bits && (bits != v3d->pa_bits || mask != v3d->dma_mask)) {
++        dev_err(v3d->drm.dev, "GPU MMU reach at setup raw=%#x expected=%#x bits=%u expected=%u mask=%#llx expected=%#llx\n",
++                debug, v3d->mmu_debug, bits, v3d->pa_bits, mask, v3d->dma_mask);
++        panic("GPU MMU hardware reach changed before table setup");
++    }
++    if (!v3d->pa_bits)
++        dev_info(v3d->drm.dev, "GPU DMA reach version=%u mmu_debug=%#x pa_bits=%u pte_bits=36 mask=%#llx bytes=%llu\n",
++                 v3d->ver, debug, bits, mask, mask + 1);
++    v3d->mmu_debug = debug;
++    v3d->pa_bits = bits;
++    v3d->dma_mask = mask;
++    int configured = gpud_gpu_set_dma_mask(mask);
++    if (configured) panic("GPU DMA mask configuration mask=%#llx result=%d expected=0", mask, configured);
+     if (gpud_gpu_validate_dma(virt_to_phys(v3d->pt), v3d->pt_paddr, 4096 * 1024) ||
+         gpud_gpu_validate_dma(virt_to_phys(v3d->mmu_scratch), v3d->mmu_scratch_paddr, 4096))
+         panic("GPU MMU table or scratch backing validation failed");
++    if (!gpud_gpu_address_fits(v3d->pt_paddr, 4096 * 1024, v3d->dma_mask) ||
++        !gpud_gpu_address_fits(v3d->mmu_scratch_paddr, 4096, v3d->dma_mask)) {
++        dev_err(v3d->drm.dev, "GPU MMU storage table=%#llx bytes=4194304 scratch=%#llx bytes=4096 mask=%#llx expected wholly reachable\n",
++                v3d->pt_paddr, v3d->mmu_scratch_paddr, v3d->dma_mask);
++        panic("GPU MMU storage reach validation failed");
++    }
+     mb();
+ 	V3D_WRITE(V3D_MMU_PT_PA_BASE, v3d->pt_paddr >> V3D_MMU_PAGE_SHIFT);
+ 	V3D_WRITE(V3D_MMU_CTL,

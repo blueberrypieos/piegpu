@@ -1,0 +1,132 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: mask inherited HVS sources and acknowledge every latched cause
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -9,6 +9,7 @@
+ /* Modified 2026-11-26: Stop unclaimed incoming channels after client modeset retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop inherited pipelines before hardware setup (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Cancel abandoned flip events (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Count HVS interrupt causes (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -364,6 +365,8 @@
+ 	struct drm_mm dlist_mm;
+ 	struct drm_mm_node incoming_dlists[2 * HVS_NUM_CHANNELS];
+ 	u32 incoming_channels;
++	u64 irq_calls, irq_unhandled, irq_eof[HVS_NUM_CHANNELS];
++	u32 irq_first_status, irq_first_control, irq_status_seen;
+ 
+ 	/* Memory manager for the LBM memory used by HVS scaling. */
+ 	struct drm_mm lbm_mm;
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -12,6 +12,7 @@
+ /* Modified 2026-11-26: Release the handle allocators at unbind (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Defer hardware setup until inherited pipelines stop (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release abandoned flip events (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Mask inherited sources and acknowledge every latched interrupt cause (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -1476,6 +1477,28 @@
+ 	DRM_DEV_ERROR(dev->dev, "HVS underrun\n");
+ }
+ 
++static void gpud_hvs_mask_interrupts(struct vc4_hvs *hvs)
++{
++	struct vc4_dev *vc4 = hvs->vc4;
++	u32 control = HVS_READ(SCALER_DISPCTRL);
++	u32 mask = SCALER_DISPCTRL_DISPEIRQ(0) |
++		SCALER_DISPCTRL_DISPEIRQ(1) | SCALER_DISPCTRL_DISPEIRQ(2) |
++		SCALER_DISPCTRL_DMAEIRQ | SCALER_DISPCTRL_SCLEIRQ;
++
++	if (vc4->gen == VC4_GEN_5)
++		mask |= SCALER5_DISPCTRL_SLVEIRQ |
++			SCALER5_DISPCTRL_DSPEIVST(0) |
++			SCALER5_DISPCTRL_DSPEIVST(1) |
++			SCALER5_DISPCTRL_DSPEIVST(2);
++	else
++		mask |= SCALER_DISPCTRL_SLVWREIRQ | SCALER_DISPCTRL_SLVRDEIRQ;
++
++	drm_info(&vc4->base, "HVS IRQ mask control=%#x status=%#x disabled_bits=%#x\n",
++		 control, HVS_READ(SCALER_DISPSTAT), control & mask);
++	HVS_WRITE(SCALER_DISPCTRL, control & ~mask);
++	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_IRQSCL);
++}
++
+ static irqreturn_t vc4_hvs_irq_handler(int irq, void *data)
+ {
+ 	struct drm_device *dev = data;
+@@ -1502,6 +1525,12 @@
+ 
+ 	status = HVS_READ(SCALER_DISPSTAT);
+ 	control = HVS_READ(SCALER_DISPCTRL);
++	if (!hvs->irq_calls) {
++		hvs->irq_first_status = status;
++		hvs->irq_first_control = control;
++	}
++	hvs->irq_calls++;
++	hvs->irq_status_seen |= status;
+ 
+ 	for (channel = 0; channel < SCALER_CHANNELS_COUNT; channel++) {
+ 		dspeislur = (vc4->gen == VC4_GEN_5) ?
+@@ -1520,15 +1549,15 @@
+ 		}
+ 
+ 		if (status & SCALER_DISPSTAT_EOF(channel)) {
++			hvs->irq_eof[channel]++;
+ 			vc4_hvs_schedule_dlist_sweep(hvs, channel);
+ 			irqret = IRQ_HANDLED;
+ 		}
+ 	}
+ 
+-	/* Clear every per-channel interrupt flag. */
+-	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_IRQMASK(0) |
+-				   SCALER_DISPSTAT_IRQMASK(1) |
+-				   SCALER_DISPSTAT_IRQMASK(2));
++	if (irqret == IRQ_NONE)
++		hvs->irq_unhandled++;
++	HVS_WRITE(SCALER_DISPSTAT, SCALER_DISPSTAT_IRQSCL);
+ 
+ 	return irqret;
+ }
+@@ -1881,6 +1910,9 @@
+ 	else
+ 		dispctrl &= ~(SCALER_DISPCTRL_DMAEIRQ |
+ 			      SCALER5_DISPCTRL_SLVEIRQ |
++			      SCALER5_DISPCTRL_DSPEIVST(0) |
++			      SCALER5_DISPCTRL_DSPEIVST(1) |
++			      SCALER5_DISPCTRL_DSPEIVST(2) |
+ 			      SCALER5_DISPCTRL_DSPEIEOF(0) |
+ 			      SCALER5_DISPCTRL_DSPEIEOF(1) |
+ 			      SCALER5_DISPCTRL_DSPEIEOF(2) |
+@@ -2344,6 +2376,7 @@
+ 		return ret;
+ 
+ 	if (vc4->gen < VC4_GEN_6_C) {
++		gpud_hvs_mask_interrupts(hvs);
+ 		ret = devm_request_irq(dev, platform_get_irq(pdev, 0),
+ 				       vc4_hvs_irq_handler, 0, "vc4 hvs", drm);
+ 		if (ret)
+@@ -2392,6 +2425,14 @@
+ 	unsigned long flags;
+ 	unsigned int released = 0;
+ 
++	if (vc4->gen < VC4_GEN_6_C) {
++		gpud_hvs_mask_interrupts(hvs);
++		synchronize_irq(platform_get_irq(to_platform_device(dev), 0));
++		drm_info(drm, "HVS IRQ causes calls=%llu unhandled=%llu first_control=%#x first_status=%#x status_seen=%#x eof0=%llu eof1=%llu eof2=%llu\n",
++			 hvs->irq_calls, hvs->irq_unhandled, hvs->irq_first_control,
++			 hvs->irq_first_status, hvs->irq_status_seen,
++			 hvs->irq_eof[0], hvs->irq_eof[1], hvs->irq_eof[2]);
++	}
+ 	cancel_work_sync(&hvs->free_dlist_work);
+ 	spin_lock_irqsave(&hvs->mm_lock, flags);
+ 	list_for_each_entry_safe(entry, entry_next, &hvs->stale_dlist_entries, node) {

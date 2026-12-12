@@ -1,0 +1,101 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Bind process render files and explicit session budgets
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -2,6 +2,9 @@
+ /* Copyright 2018 Marty E. Plummer <hanetzer@startmail.com> */
+ /* Copyright 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> */
+ /* Copyright 2019 Collabora ltd. */
++/* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Propagate power failures and preserve runtime retirement (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Bind the session budget before allocating page tables (GPL-2.0 section 2(a)). */
+ 
+ #ifdef CONFIG_ARM_ARCH_TIMER
+ #include <asm/arch_timer.h>
+@@ -302,6 +305,7 @@
+ 
+ 	kref_init(&job->refcount);
+ 
++	job->gpud_file = file_priv;
+ 	job->pfdev = pfdev;
+ 	job->jc = args->jc;
+ 	job->requirements = args->requirements;
+@@ -557,14 +561,11 @@
+ 	if (!panfrost_priv)
+ 		return -ENOMEM;
+ 
++	atomic_set(&panfrost_priv->gpud_cancelled, 0);
+ 	panfrost_priv->pfdev = pfdev;
+ 	file->driver_priv = panfrost_priv;
+ 
+-	panfrost_priv->mmu = panfrost_mmu_ctx_create(pfdev);
+-	if (IS_ERR(panfrost_priv->mmu)) {
+-		ret = PTR_ERR(panfrost_priv->mmu);
+-		goto err_free;
+-	}
++	panfrost_priv->mmu = NULL;
+ 
+ 	ret = panfrost_job_open(panfrost_priv);
+ 	if (ret)
+@@ -584,7 +585,7 @@
+ {
+ 	struct panfrost_file_priv *panfrost_priv = file->driver_priv;
+ 
+-	panfrost_perfcnt_close(file);
++
+ 	panfrost_job_close(panfrost_priv);
+ 
+ 	panfrost_mmu_ctx_put(panfrost_priv->mmu);
+@@ -601,8 +602,6 @@
+ 	PANFROST_IOCTL(MMAP_BO,		mmap_bo,	DRM_RENDER_ALLOW),
+ 	PANFROST_IOCTL(GET_PARAM,	get_param,	DRM_RENDER_ALLOW),
+ 	PANFROST_IOCTL(GET_BO_OFFSET,	get_bo_offset,	DRM_RENDER_ALLOW),
+-	PANFROST_IOCTL(PERFCNT_ENABLE,	perfcnt_enable,	DRM_RENDER_ALLOW),
+-	PANFROST_IOCTL(PERFCNT_DUMP,	perfcnt_dump,	DRM_RENDER_ALLOW),
+ 	PANFROST_IOCTL(MADVISE,		madvise,	DRM_RENDER_ALLOW),
+ 	PANFROST_IOCTL(SET_LABEL_BO,	set_label_bo,	DRM_RENDER_ALLOW),
+ };
+@@ -741,7 +740,7 @@
+ 	if (!pfdev->comp)
+ 		return -ENODEV;
+ 
+-	pfdev->coherent = device_get_dma_attr(&pdev->dev) == DEV_DMA_COHERENT;
++	pfdev->coherent = false;
+ 
+ 	/* Allocate and initialize the DRM device. */
+ 	ddev = drm_dev_alloc(&panfrost_drm_driver, &pdev->dev);
+@@ -775,7 +774,7 @@
+ 	if (err < 0)
+ 		goto err_out1;
+ 
+-	err = panfrost_gem_shrinker_init(ddev);
++	err = 0;
+ 	if (err)
+ 		goto err_out2;
+ 
+@@ -798,7 +797,7 @@
+ 	struct drm_device *ddev = pfdev->ddev;
+ 
+ 	drm_dev_unregister(ddev);
+-	panfrost_gem_shrinker_cleanup(ddev);
++
+ 
+ 	pm_runtime_get_sync(pfdev->dev);
+ 	pm_runtime_disable(pfdev->dev);
+@@ -962,9 +961,8 @@
+ 	.remove		= panfrost_remove,
+ 	.driver		= {
+ 		.name	= "panfrost",
+-		.pm	= pm_ptr(&panfrost_pm_ops),
++		.pm	= &panfrost_pm_ops,
+ 		.of_match_table = dt_match,
+-		.dev_groups = panfrost_groups,
+ 	},
+ };
+ module_platform_driver(panfrost_driver);

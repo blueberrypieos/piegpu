@@ -1,0 +1,250 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: publish armed V3D jobs atomically and pin completion references
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-27
+
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Ignore interrupts while V3D is not powered (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Pin armed GPU jobs across completion and reject incomplete publication (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -21,6 +22,8 @@
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+ #include "v3d_trace.h"
++#include "gpud_gpu_memory.h"
++#include "gpud_trace.h"
+ 
+ #define V3D_CORE_IRQS(ver) ((u32)(V3D_INT_OUTOMEM |	\
+ 				  V3D_INT_FLDONE |	\
+@@ -87,19 +90,35 @@
+ 
+ static void
+ v3d_irq_signal_fence(struct v3d_dev *v3d, enum v3d_queue q,
+-		     void (*trace_irq)(struct drm_device *, uint64_t))
++                     void (*trace_irq)(struct drm_device *, uint64_t))
+ {
+-	struct v3d_queue_state *queue = &v3d->queue[q];
+-	struct v3d_job *job = queue->active_job;
+-	struct v3d_fence *fence = to_v3d_fence(job->irq_fence);
+-
+-	v3d_perfmon_stop(v3d, job->perfmon, true);
+-
+-	v3d_job_update_stats(job, q);
+-	trace_irq(&v3d->drm, fence->seqno);
+-
+-	queue->active_job = NULL;
+-	dma_fence_signal(&fence->base);
++    struct v3d_queue_state *queue = &v3d->queue[q];
++    struct v3d_job *job;
++    struct v3d_fence *fence;
++    unsigned long flags;
++    spin_lock_irqsave(&queue->queue_lock, flags);
++    job = queue->active_job;
++    if (!job || !job->irq_fence) {
++        bool incomplete = job != NULL;
++        spin_unlock_irqrestore(&queue->queue_lock, flags);
++        gpud_phase("gpu.irq.completion.unarmed", q, incomplete);
++        dev_warn(v3d->drm.dev, "GPU completion queue=%u active_job=%u armed_fence=0 expected=1,1; no fence signaled\n",
++                 q, incomplete);
++        if (incomplete) gpud_gpu_retirement_fail(-EIO);
++        return;
++    }
++    kref_get(&job->refcount);
++    fence = to_v3d_fence(dma_fence_get(job->irq_fence));
++    queue->active_job = NULL;
++    spin_unlock_irqrestore(&queue->queue_lock, flags);
++
++    v3d_perfmon_stop(v3d, job->perfmon, true);
++    v3d_job_update_stats(job, q);
++    trace_irq(&v3d->drm, fence->seqno);
++    gpud_phase("gpu.irq.completion.signal", q, fence->seqno);
++    dma_fence_signal(&fence->base);
++    dma_fence_put(&fence->base);
++    v3d_job_put(job);
+ }
+ 
+ static irqreturn_t
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Propagate imported CPU-buffer mapping failures (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Verify the shared MMU before every hardware queue submission (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Publish armed GPU jobs under the completion lock (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -201,6 +202,22 @@
+ 		preempt_enable();
+ }
+ 
++static void v3d_job_set_active(struct v3d_dev *v3d, enum v3d_queue q,
++                               struct v3d_job *job, struct dma_fence *fence)
++{
++    struct v3d_queue_state *queue = &v3d->queue[q];
++    struct dma_fence *old = NULL;
++    unsigned long flags;
++    spin_lock_irqsave(&queue->queue_lock, flags);
++    if (job) {
++        old = job->irq_fence;
++        job->irq_fence = dma_fence_get(fence);
++    }
++    queue->active_job = job;
++    spin_unlock_irqrestore(&queue->queue_lock, flags);
++    dma_fence_put(old);
++}
++
+ static struct dma_fence *v3d_bin_job_run(struct drm_sched_job *sched_job)
+ {
+ 	struct v3d_bin_job *job = to_bin_job(sched_job);
+@@ -211,19 +228,18 @@
+ 	unsigned long irqflags;
+ 
+ 	if (unlikely(job->base.base.s_fence->finished.error)) {
+-		spin_lock_irqsave(&queue->queue_lock, irqflags);
+-		queue->active_job = NULL;
+-		spin_unlock_irqrestore(&queue->queue_lock, irqflags);
++		v3d_job_set_active(v3d, V3D_BIN, NULL, NULL);
+ 		return NULL;
+ 	}
+ 
++	v3d_job_set_active(v3d, V3D_BIN, NULL, NULL);
++
+ 	gpud_v3d_mmu_check_job(v3d);
+ 
+ 	/* Lock required around bin_job update vs
+ 	 * v3d_overflow_mem_work().
+ 	 */
+ 	spin_lock_irqsave(&queue->queue_lock, irqflags);
+-	queue->active_job = &job->base;
+ 	/* Clear out the overflow allocation, so we don't
+ 	 * reuse the overflow attached to a previous job.
+ 	 */
+@@ -236,15 +252,12 @@
+ 	if (IS_ERR(fence))
+ 		return NULL;
+ 
+-	if (job->base.irq_fence)
+-		dma_fence_put(job->base.irq_fence);
+-	job->base.irq_fence = dma_fence_get(fence);
+-
+ 	trace_v3d_submit_cl(dev, false, to_v3d_fence(fence)->seqno,
+ 			    job->start, job->end);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_BIN);
+ 	v3d_perfmon_start(v3d, job->base.perfmon);
++	v3d_job_set_active(v3d, V3D_BIN, &job->base, fence);
+ 
+ 	/* Set the current and end address of the control list.
+ 	 * Writing the end register is what starts the job.
+@@ -272,13 +285,13 @@
+ 	struct dma_fence *fence;
+ 
+ 	if (unlikely(job->base.base.s_fence->finished.error)) {
+-		v3d->queue[V3D_RENDER].active_job = NULL;
++		v3d_job_set_active(v3d, V3D_RENDER, NULL, NULL);
+ 		return NULL;
+ 	}
+ 
+-	gpud_v3d_mmu_check_job(v3d);
++	v3d_job_set_active(v3d, V3D_RENDER, NULL, NULL);
+ 
+-	v3d->queue[V3D_RENDER].active_job = &job->base;
++	gpud_v3d_mmu_check_job(v3d);
+ 
+ 	/* Can we avoid this flush?  We need to be careful of
+ 	 * scheduling, though -- imagine job0 rendering to texture and
+@@ -292,15 +305,12 @@
+ 	if (IS_ERR(fence))
+ 		return NULL;
+ 
+-	if (job->base.irq_fence)
+-		dma_fence_put(job->base.irq_fence);
+-	job->base.irq_fence = dma_fence_get(fence);
+-
+ 	trace_v3d_submit_cl(dev, true, to_v3d_fence(fence)->seqno,
+ 			    job->start, job->end);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_RENDER);
+ 	v3d_perfmon_start(v3d, job->base.perfmon);
++	v3d_job_set_active(v3d, V3D_RENDER, &job->base, fence);
+ 
+ 	/* XXX: Set the QCFG */
+ 
+@@ -322,25 +332,22 @@
+ 	struct dma_fence *fence;
+ 
+ 	if (unlikely(job->base.base.s_fence->finished.error)) {
+-		v3d->queue[V3D_TFU].active_job = NULL;
++		v3d_job_set_active(v3d, V3D_TFU, NULL, NULL);
+ 		return NULL;
+ 	}
+ 
+-	gpud_v3d_mmu_check_job(v3d);
++	v3d_job_set_active(v3d, V3D_TFU, NULL, NULL);
+ 
+-	v3d->queue[V3D_TFU].active_job = &job->base;
++	gpud_v3d_mmu_check_job(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_TFU);
+ 	if (IS_ERR(fence))
+ 		return NULL;
+ 
+-	if (job->base.irq_fence)
+-		dma_fence_put(job->base.irq_fence);
+-	job->base.irq_fence = dma_fence_get(fence);
+-
+ 	trace_v3d_submit_tfu(dev, to_v3d_fence(fence)->seqno);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_TFU);
++	v3d_job_set_active(v3d, V3D_TFU, &job->base, fence);
+ 
+ 	V3D_WRITE(V3D_TFU_IIA(v3d->ver), job->args.iia);
+ 	V3D_WRITE(V3D_TFU_IIS(v3d->ver), job->args.iis);
+@@ -372,10 +379,12 @@
+ 	int i, csd_cfg0_reg;
+ 
+ 	if (unlikely(job->base.base.s_fence->finished.error)) {
+-		v3d->queue[V3D_CSD].active_job = NULL;
++		v3d_job_set_active(v3d, V3D_CSD, NULL, NULL);
+ 		return NULL;
+ 	}
+ 
++	v3d_job_set_active(v3d, V3D_CSD, NULL, NULL);
++
+ 	gpud_v3d_mmu_check_job(v3d);
+ 
+ 
+@@ -384,22 +393,17 @@
+ 	    !V3D_GET_FIELD(job->args.cfg[2], V3D_CSD_QUEUED_CFG2_NUM_WGS_Z))
+ 		return NULL;
+ 
+-	v3d->queue[V3D_CSD].active_job = &job->base;
+-
+ 	v3d_invalidate_caches(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_CSD);
+ 	if (IS_ERR(fence))
+ 		return NULL;
+ 
+-	if (job->base.irq_fence)
+-		dma_fence_put(job->base.irq_fence);
+-	job->base.irq_fence = dma_fence_get(fence);
+-
+ 	trace_v3d_submit_csd(dev, to_v3d_fence(fence)->seqno);
+ 
+ 	v3d_job_start_stats(&job->base, V3D_CSD);
+ 	v3d_perfmon_start(v3d, job->base.perfmon);
++	v3d_job_set_active(v3d, V3D_CSD, &job->base, fence);
+ 
+ 	csd_cfg0_reg = V3D_CSD_QUEUED_CFG0(v3d->ver);
+ 	for (i = 1; i <= 6; i++)

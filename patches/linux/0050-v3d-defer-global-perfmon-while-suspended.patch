@@ -1,0 +1,27 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: defer global counter programming while native V3D is suspended
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-27
+
+--- a/drivers/gpu/drm/v3d/v3d_perfmon.c
++++ b/drivers/gpu/drm/v3d/v3d_perfmon.c
+@@ -4,6 +4,7 @@
+  */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-27: Defer global counter programming while native V3D is suspended (GPL-2.0 section 2(a)). */
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+@@ -597,7 +598,7 @@
+ 		v3d->perfmon_state.active = perfmon;
+ 
+ 
+-		if (pm_runtime_get_if_active(v3d->drm.dev)) {
++		if (READ_ONCE(v3d->powered) && pm_runtime_get_if_active(v3d->drm.dev)) {
+ 			v3d_perfmon_hw_start(v3d, perfmon);
+ 			v3d_pm_runtime_put(v3d);
+ 		}

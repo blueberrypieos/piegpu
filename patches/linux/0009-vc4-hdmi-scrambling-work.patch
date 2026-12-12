@@ -1,0 +1,71 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4_hdmi's scrambling work outlived the HDMI encoder. A mode whose TMDS
+rate is over 340 MHz (3840x2160 at 60 Hz, the console's on a 4K display)
+turns scrambling on and queues scrambling_work for a second later, which
+checks the sink's SCDC status and queues itself again until the sink
+scrambles. The only cancel is in vc4_hdmi_disable_scrambling(), which
+unbinding never reaches: vc4_drm_unbind() calls drm_dev_unplug() before
+drm_atomic_helper_shutdown(), and vc4_crtc_disable() then returns at
+drm_dev_enter() before the encoder's post_crtc_disable. Unloading piedrm
+within that second freed vc4_hdmi (drm_managed_release) with the work's
+timer still pending: the timer list then held freed memory, which the
+kernel zeroes, and walking it at unload (lkpi_timer_fini) followed a
+NULL link: a kernel data abort and a reboot. A devm action, released at
+the component's unbind before the DDC adapter is put and before the DRM
+device (and vc4_hdmi with it) is freed, now disables the work
+(disable_delayed_work_sync: cancelled, its timer off, and queueing it
+again does nothing). And vc4_hdmi_disable_scrambling() cancelled the work
+only if it was pending: one running then queued itself again and turned
+the sink's scrambling back on after the source's was off; it is
+cancelled whether pending or not.
+
+diff -ruN a/drivers/gpu/drm/vc4/vc4_hdmi.c b/drivers/gpu/drm/vc4/vc4_hdmi.c
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -6,6 +6,7 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ /* Modified 2026-11-25: Compile HDMI audio and CEC code only when those features are enabled (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Cancel the scrambling work when the HDMI encoder is unbound (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -809,8 +810,8 @@
+ 
+ 	vc4_hdmi->scdc_enabled = false;
+ 
+-	if (delayed_work_pending(&vc4_hdmi->scrambling_work))
+-		cancel_delayed_work_sync(&vc4_hdmi->scrambling_work);
++
++	cancel_delayed_work_sync(&vc4_hdmi->scrambling_work);
+ 
+ 	if (!drm_dev_enter(drm, &idx))
+ 		return;
+@@ -843,6 +844,14 @@
+ 			   msecs_to_jiffies(SCRAMBLING_POLLING_DELAY_MS));
+ }
+ 
++
++static void vc4_hdmi_scrambling_work_release(void *ptr)
++{
++	struct vc4_hdmi *vc4_hdmi = ptr;
++
++	disable_delayed_work_sync(&vc4_hdmi->scrambling_work);
++}
++
+ static void vc4_hdmi_encoder_post_crtc_disable(struct drm_encoder *encoder,
+ 					       struct drm_atomic_state *state)
+ {
+@@ -3263,6 +3272,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_add_action_or_reset(dev, vc4_hdmi_scrambling_work_release, vc4_hdmi);
++	if (ret)
++		return ret;
++
+ 	/* Only use the GPIO HPD pin if present in the DT, otherwise
+ 	 * we'll use the HDMI core's register.
+ 	 */

@@ -1,0 +1,63 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: enable HVS channel interrupts only while EOF retirement is armed
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c
+@@ -13,6 +13,7 @@
+ /* Modified 2026-11-26: Defer hardware setup until inherited pipelines stop (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Release abandoned flip events (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Mask inherited sources and acknowledge every latched interrupt cause (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Enable channel interrupts only while EOF retirement is armed (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 HVS module.
+@@ -548,13 +549,13 @@
+ 	case VC4_GEN_4:
+ 		HVS_WRITE(SCALER_DISPCTRL,
+ 			  HVS_READ(SCALER_DISPCTRL) |
+-			  SCALER_DISPCTRL_DSPEIEOF(channel));
++			  SCALER_DISPCTRL_DSPEIEOF(channel) | SCALER_DISPCTRL_DISPEIRQ(channel));
+ 		break;
+ 
+ 	case VC4_GEN_5:
+ 		HVS_WRITE(SCALER_DISPCTRL,
+ 			  HVS_READ(SCALER_DISPCTRL) |
+-			  SCALER5_DISPCTRL_DSPEIEOF(channel));
++			  SCALER5_DISPCTRL_DSPEIEOF(channel) | SCALER_DISPCTRL_DISPEIRQ(channel));
+ 		break;
+ 
+ 	case VC4_GEN_6_C:
+@@ -581,13 +582,13 @@
+ 	case VC4_GEN_4:
+ 		HVS_WRITE(SCALER_DISPCTRL,
+ 			  HVS_READ(SCALER_DISPCTRL) &
+-			  ~SCALER_DISPCTRL_DSPEIEOF(channel));
++			  ~(SCALER_DISPCTRL_DSPEIEOF(channel) | SCALER_DISPCTRL_DISPEIRQ(channel)));
+ 		break;
+ 
+ 	case VC4_GEN_5:
+ 		HVS_WRITE(SCALER_DISPCTRL,
+ 			  HVS_READ(SCALER_DISPCTRL) &
+-			  ~SCALER5_DISPCTRL_DSPEIEOF(channel));
++			  ~(SCALER5_DISPCTRL_DSPEIEOF(channel) | SCALER_DISPCTRL_DISPEIRQ(channel)));
+ 		break;
+ 
+ 	case VC4_GEN_6_C:
+@@ -1889,9 +1890,9 @@
+ 				   SCALER_DISPSTAT_EUFLOW(2));
+ 
+ 	dispctrl = HVS_READ(SCALER_DISPCTRL);
+-	dispctrl |= SCALER_DISPCTRL_DISPEIRQ(0) |
+-		    SCALER_DISPCTRL_DISPEIRQ(1) |
+-		    SCALER_DISPCTRL_DISPEIRQ(2);
++	dispctrl &= ~(SCALER_DISPCTRL_DISPEIRQ(0) |
++		      SCALER_DISPCTRL_DISPEIRQ(1) |
++		      SCALER_DISPCTRL_DISPEIRQ(2));
+ 
+ 	if (vc4->gen == VC4_GEN_4)
+ 		dispctrl &= ~(SCALER_DISPCTRL_DMAEIRQ |

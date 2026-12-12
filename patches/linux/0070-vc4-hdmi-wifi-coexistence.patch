@@ -1,0 +1,124 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Lower the TMDS character rate out of WiFi channel 1 in every connector check
+ The 1440p at 60 Hz TMDS bit rate falls in WiFi channel 1, from 2.4 GHz to
+ 2.422 GHz with 22 MHz bandwidth. A slightly lower clock moves it out of that
+ range.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-10
+
+--- a/drivers/gpu/drm/vc4/vc4_hdmi.c
++++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
+@@ -12,6 +12,7 @@
+ /* Modified 2026-11-26: Request the audio and CEC clocks only when those features are enabled (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Defer hotplug detection, report HPD state and avoid duplicate EDID reads (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Debounce and quarantine hotplug storms on an isolated HDMI workqueue (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-10: Lower the TMDS character rate in every connector check and scale the pixel and CRTC clocks with it for WiFi coexistence (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 Falcon HDMI module
+@@ -535,6 +536,22 @@
+ 	return drm_edid_connector_add_modes(connector);
+ }
+ 
++#define WIFI_2_4GHz_CH1_MIN_FREQ	2400000000ULL
++#define WIFI_2_4GHz_CH1_MAX_FREQ	2422000000ULL
++
++static int vc4_hdmi_wifi_clock(struct vc4_hdmi *vc4_hdmi, int clock,
++			       unsigned long long tmds_char_rate)
++{
++	unsigned long long tmds_bit_rate = tmds_char_rate * 10;
++
++	if (!vc4_hdmi->disable_wifi_frequencies ||
++	    tmds_bit_rate < WIFI_2_4GHz_CH1_MIN_FREQ ||
++	    tmds_bit_rate > WIFI_2_4GHz_CH1_MAX_FREQ)
++		return clock;
++
++	return div_u64((u64)clock * 238560000, tmds_char_rate);
++}
++
+ static int vc4_hdmi_connector_atomic_check(struct drm_connector *connector,
+ 					   struct drm_atomic_state *state)
+ {
+@@ -543,6 +560,8 @@
+ 	struct drm_connector_state *new_state =
+ 		drm_atomic_get_new_connector_state(state, connector);
+ 	struct drm_crtc *crtc = new_state->crtc;
++	struct drm_crtc_state *new_crtc_state;
++	int clock, ret;
+ 
+ 	if (!crtc)
+ 		return 0;
+@@ -583,7 +602,23 @@
+ 		crtc_state->mode_changed = true;
+ 	}
+ 
+-	return drm_atomic_helper_connector_hdmi_check(connector, state);
++	ret = drm_atomic_helper_connector_hdmi_check(connector, state);
++	if (ret)
++		return ret;
++
++	new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	if (!new_crtc_state || !new_crtc_state->mode.clock)
++		return 0;
++
++	clock = vc4_hdmi_wifi_clock(connector_to_vc4_hdmi(connector),
++				    new_crtc_state->mode.clock,
++				    new_state->hdmi.tmds_char_rate);
++	if (clock != new_crtc_state->mode.clock)
++		new_state->hdmi.tmds_char_rate =
++			div_u64(new_state->hdmi.tmds_char_rate * clock,
++				new_crtc_state->mode.clock);
++
++	return 0;
+ }
+ 
+ static void vc4_hdmi_connector_reset(struct drm_connector *connector)
+@@ -1789,17 +1824,14 @@
+ 	.clear_infoframe	= vc4_hdmi_clear_infoframe,
+ };
+ 
+-#define WIFI_2_4GHz_CH1_MIN_FREQ	2400000000ULL
+-#define WIFI_2_4GHz_CH1_MAX_FREQ	2422000000ULL
+-
+ static int vc4_hdmi_encoder_atomic_check(struct drm_encoder *encoder,
+ 					 struct drm_crtc_state *crtc_state,
+ 					 struct drm_connector_state *conn_state)
+ {
+ 	struct vc4_hdmi *vc4_hdmi = encoder_to_vc4_hdmi(encoder);
+ 	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+-	unsigned long long tmds_char_rate = mode->clock * 1000;
+-	unsigned long long tmds_bit_rate;
++	unsigned long long tmds_char_rate;
++	int clock;
+ 
+ 	if (vc4_hdmi->variant->unsupported_odd_h_timings ||
+ 	    (vc4_hdmi->variant->unsupported_int_odd_h_timings &&
+@@ -1823,18 +1855,13 @@
+ 			return -EINVAL;
+ 	}
+ 
+-	/*
+-	 * The 1440p@60 pixel rate is in the same range than the first
+-	 * WiFi channel (between 2.4GHz and 2.422GHz with 22MHz
+-	 * bandwidth). Slightly lower the frequency to bring it out of
+-	 * the WiFi range.
+-	 */
+-	tmds_bit_rate = tmds_char_rate * 10;
+-	if (vc4_hdmi->disable_wifi_frequencies &&
+-	    (tmds_bit_rate >= WIFI_2_4GHz_CH1_MIN_FREQ &&
+-	     tmds_bit_rate <= WIFI_2_4GHz_CH1_MAX_FREQ)) {
+-		mode->clock = 238560;
+-		tmds_char_rate = mode->clock * 1000;
++	tmds_char_rate = drm_hdmi_compute_mode_clock(&crtc_state->mode,
++						     conn_state->hdmi.output_bpc,
++						     conn_state->hdmi.output_format);
++	clock = vc4_hdmi_wifi_clock(vc4_hdmi, mode->clock, tmds_char_rate);
++	if (clock != mode->clock) {
++		mode->crtc_clock = div_u64((u64)mode->crtc_clock * clock, mode->clock);
++		mode->clock = clock;
+ 	}
+ 
+ 	return 0;

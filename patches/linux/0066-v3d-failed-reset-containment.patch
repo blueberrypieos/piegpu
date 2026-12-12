@@ -1,0 +1,175 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Propagate reset failures and finish queued jobs without hardware retries
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-07
+
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-26: Retire MMU access before releasing GPU storage and trace shutdown phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-07: Stop reset restoration after a failed power transition (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -24,6 +25,8 @@
+ #include "v3d_regs.h"
+ #include "gpud_trace.h"
+ #include "gpud_io.h"
++#include "gpud_gpu_lifecycle.h"
++#include "gpud_gpu_memory.h"
+ #include "v3d_trace.h"
+ 
+ static void
+@@ -96,15 +99,18 @@
+ 	}
+ }
+ 
+-static void
++static int
+ v3d_reset_v3d(struct v3d_dev *v3d)
+ {
++	int error = 0;
+ 	if (v3d->reset)
+-		reset_control_reset(v3d->reset);
++		error = reset_control_reset(v3d->reset);
+ 	else
+ 		v3d_reset_by_bridge(v3d);
+-
++	if (error)
++		return error;
+ 	v3d_init_hw_state(v3d);
++	return lkpi_darwin_io_status();
+ }
+ 
+ void
+@@ -133,6 +139,10 @@
+ v3d_reset(struct v3d_dev *v3d)
+ {
+ 	struct drm_device *dev = &v3d->drm;
++	int error = gpud_gpu_device_error();
++	if (error)
++		return;
++	lkpi_darwin_io_begin();
+ 
+ 	DRM_DEV_ERROR(dev->dev, "Resetting GPU for hang.\n");
+ 	DRM_DEV_ERROR(dev->dev, "V3D_ERR_STAT: 0x%08x\n",
+@@ -147,14 +157,22 @@
+ 
+ 	v3d_idle_gca(v3d);
+ 	v3d_reset_sms(v3d);
+-	v3d_reset_v3d(v3d);
+-
+-	v3d_mmu_set_page_table(v3d);
+-	v3d_irq_reset(v3d);
+-
+-
+-	v3d_perfmon_resume(v3d);
+-
++	error = lkpi_darwin_io_status() ?: v3d_reset_v3d(v3d);
++	if (!error) {
++		v3d_mmu_set_page_table(v3d);
++		error = lkpi_darwin_io_status();
++	}
++	if (!error) {
++		v3d_irq_reset(v3d);
++		error = lkpi_darwin_io_status();
++	}
++	if (!error)
++		v3d_perfmon_resume(v3d);
++	error = lkpi_darwin_io_end() ?: error;
++	if (error) {
++		gpud_gpu_state_set(GPUD_GPU_FAILED, error);
++		gpud_gpu_retirement_fail(error);
++	}
+ 	trace_v3d_reset_end(dev);
+ }
+ 
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-27: Publish armed GPU jobs under the completion lock (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Disable queue timeouts without recovery callbacks (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-07: Complete queued jobs with the latched reset error (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -32,12 +33,16 @@
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+ #include "v3d_trace.h"
++#include "gpud_gpu_lifecycle.h"
+ 
+ #define V3D_CSD_CFG012_WG_COUNT_SHIFT 16
+ 
+ static bool v3d_job_cancelled(struct v3d_job *job)
+ {
+-	if (job->file_priv && atomic_read(&job->file_priv->gpud_cancelled))
++	int error = gpud_gpu_device_error();
++	if (error)
++		dma_fence_set_error(&job->base.s_fence->finished, error);
++	else if (job->file_priv && atomic_read(&job->file_priv->gpud_cancelled))
+ 		dma_fence_set_error(&job->base.s_fence->finished, -ECANCELED);
+ 	return job->base.s_fence->finished.error != 0;
+ }
+@@ -761,6 +766,9 @@
+ 	struct v3d_job *job = to_v3d_job(sched_job);
+ 	struct v3d_dev *v3d = job->v3d;
+ 
++	int error = gpud_gpu_device_error();
++	if (error)
++		dma_fence_set_error(&job->base.s_fence->finished, error);
+ 	if (unlikely(job->base.s_fence->finished.error))
+ 		return NULL;
+ 
+@@ -793,16 +801,17 @@
+ 	if (sched_job)
+ 		drm_sched_increase_karma(sched_job);
+ 
+-	v3d_perfmon_stop(v3d, job->perfmon, false);
+-
+-	/* get the GPU back into the init state */
+-	v3d_reset(v3d);
+-
+-	v3d->reset_counter++;
+-	spin_lock_irqsave(&v3d->queue[q].queue_lock, irqflags);
+-	if (v3d_priv)
+-		v3d_priv->reset_counter++;
+-	spin_unlock_irqrestore(&v3d->queue[q].queue_lock, irqflags);
++	if (!gpud_gpu_device_error()) {
++		v3d_perfmon_stop(v3d, job->perfmon, false);
++		v3d_reset(v3d);
++	}
++	if (!gpud_gpu_device_error()) {
++		v3d->reset_counter++;
++		spin_lock_irqsave(&v3d->queue[q].queue_lock, irqflags);
++		if (v3d_priv)
++			v3d_priv->reset_counter++;
++		spin_unlock_irqrestore(&v3d->queue[q].queue_lock, irqflags);
++	}
+ 
+ 	for (i = 0; i < V3D_MAX_QUEUES; i++)
+ 		drm_sched_resubmit_jobs(&v3d->queue[i].sched);
+@@ -822,6 +831,8 @@
+ {
+ 	struct v3d_job *job = to_v3d_job(sched_job);
+ 	struct v3d_dev *v3d = job->v3d;
++	if (gpud_gpu_device_error())
++		return v3d_gpu_reset_for_timeout(v3d, sched_job, q);
+ 	u32 ctca = V3D_CORE_READ(0, V3D_CLE_CTNCA(q));
+ 	u32 ctra = V3D_CORE_READ(0, V3D_CLE_CTNRA(q));
+ 
+@@ -871,6 +882,8 @@
+ {
+ 	struct v3d_csd_job *job = to_csd_job(sched_job);
+ 	struct v3d_dev *v3d = job->base.v3d;
++	if (gpud_gpu_device_error())
++		return v3d_gpu_reset_for_timeout(v3d, sched_job, V3D_CSD);
+ 	u32 batches = V3D_CORE_READ(0, V3D_CSD_CURRENT_CFG4(v3d->ver));
+ 
+ 	/* If we've made progress, skip reset, add the job to the pending

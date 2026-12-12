@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+/build/
+/pie-gpud
+/ext/
+/pie-gpud-displaytest
+/pie-gpud-gputest
+/debian/build/
+/debian/piegpu/
+/debian/piegpu-dev/
+/debian/piegpu-tests/
+/debian/files
+/debian/*.substvars
+
+/gpud-planes
+/tools/pie-gpuctl

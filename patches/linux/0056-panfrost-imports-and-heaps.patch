@@ -1,0 +1,84 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Import explicit permissions and retain sparse heap backing
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/panfrost/panfrost_gem.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gem.c
+@@ -1,6 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
++/* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-06: Import executable permissions explicitly and bound native placement (GPL-2.0 section 2(a)). */
+ 
++#include <lkpi/panfrost.h>
++#include "gpud_gpu_exec.h"
+ #include <linux/cleanup.h>
+ #include <linux/err.h>
+ #include <linux/slab.h>
+@@ -84,6 +88,16 @@
+ 		kvfree(bo->sgts);
+ 	}
+ 
++	if (bo->is_heap) {
++		if (bo->base.pages) {
++			for (unsigned long i = 0; i < obj->size / PAGE_SIZE; i++)
++				if (bo->base.pages[i]) put_page(bo->base.pages[i]);
++			kvfree(bo->base.pages);
++			bo->base.pages = NULL;
++			refcount_set(&bo->base.pages_use_count, 0);
++		}
++		lkpi_panfrost_heap_detach(obj->filp->f_mapping);
++	}
+ 	drm_gem_shmem_free(&bo->base);
+ }
+ 
+@@ -171,9 +185,12 @@
+ 	 * 16MB and aligning executable buffers to their size will avoid
+ 	 * crossing a 16MB boundary.
+ 	 */
+-	if (!bo->noexec)
+-		align = size >> PAGE_SHIFT;
+-	else
++	if (!bo->noexec) {
++        unsigned long long bytes=0;
++        ret=gpud_gpu_exec_size(GPUD_GPU_IMPORT_EXECUTABLE,size,&bytes);
++        if (ret) { drm_gem_object_put(obj); kfree(mapping); return ret; }
++        align=bytes>>PAGE_SHIFT;
++    } else
+ 		align = size >= SZ_2M ? SZ_2M >> PAGE_SHIFT : 0;
+ 
+ 	mapping->mmu = panfrost_mmu_ctx_get(priv->mmu);
+@@ -324,9 +341,7 @@
+ }
+ 
+ struct drm_gem_object *
+-panfrost_gem_prime_import_sg_table(struct drm_device *dev,
+-				   struct dma_buf_attachment *attach,
+-				   struct sg_table *sgt)
++pie_panfrost_gem_import_sg_table(struct drm_device *dev,struct dma_buf_attachment *attach,struct sg_table *sgt,u32 flags)
+ {
+ 	struct drm_gem_object *obj;
+ 	struct panfrost_gem_object *bo;
+@@ -336,7 +351,7 @@
+ 		return ERR_CAST(obj);
+ 
+ 	bo = to_panfrost_bo(obj);
+-	bo->noexec = true;
++	bo->noexec = !(flags&GPUD_GPU_IMPORT_EXECUTABLE);
+ 
+ 	/*
+ 	 * We assign this generic label because this function cannot
+@@ -350,6 +365,9 @@
+ 
+ 	return obj;
+ }
++struct drm_gem_object *panfrost_gem_prime_import_sg_table(struct drm_device *dev,struct dma_buf_attachment *attach,struct sg_table *sgt)
++{ return pie_panfrost_gem_import_sg_table(dev,attach,sgt,0); }
++
+ 
+ void
+ panfrost_gem_set_label(struct drm_gem_object *obj, const char *label)

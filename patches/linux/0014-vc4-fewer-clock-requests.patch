@@ -1,0 +1,132 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+vc4: fewer firmware clock requests in an atomic commit, a backport of
+Raspberry Pi's rpi-6.18.y commit b0f70212b2fe ("drm/vc4: kms: Reduce
+firmware clock requests during atomic commits", Dom Cobley), newer than
+the vendored commit. On the BCM2711 (GEN_5) vc4_atomic_commit_tail asked
+for the HVS's core clock at 500 MHz or more at the start of every
+commit, page flips too, and for the load's rate at its end: four
+clk_set_min_rate calls and a clk_get_rate a commit, each a firmware
+mailbox query of the clock's rate (the LinuxKPI reads a firmware
+clock's rate from the firmware each time, as Linux's
+CLK_GET_RATE_NOCACHE clocks do), about 0.5 ms of each commit's tail on
+the Pi 4, inside the time between a compositor's commit and its vblank.
+Now the 500 MHz floor is for commits that need a modeset; a plane
+update still asks for the larger of the old and new states' rates
+first; and a request for the rate last asked for is skipped (vc4_hvs's
+core_clk_min_rate). Steady page flips make no mailbox calls. The
+BCM2712 (GEN_6) sets no clock here: unchanged.
+
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2015 Broadcom
+  */
+ /* Modified 2026-11-28: Let the process driver choose the TXP match table (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
+ #ifndef _VC4_DRV_H_
+ #define _VC4_DRV_H_
+ 
+@@ -340,6 +341,9 @@
+ 	struct clk *core_clk;
+ 	struct clk *disp_clk;
+ 
++
++	unsigned long core_clk_min_rate;
++
+ 	struct {
+ 		unsigned int desc;
+ 		unsigned int enabled: 1;
+--- a/drivers/gpu/drm/vc4/vc4_kms.c
++++ b/drivers/gpu/drm/vc4/vc4_kms.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2015 Broadcom
+  */
++/* Modified 2026-11-28: Request fewer firmware clocks in an atomic commit (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: VC4 KMS
+@@ -385,6 +386,37 @@
+ 	}
+ }
+ 
++
++static void vc4_hvs_set_min_core_rate(struct vc4_hvs *hvs,
++				      unsigned long core_rate)
++{
++	struct drm_device *dev = &hvs->vc4->base;
++
++	if (core_rate == hvs->core_clk_min_rate)
++		return;
++
++	hvs->core_clk_min_rate = core_rate;
++
++	WARN_ON(clk_set_min_rate(hvs->core_clk, core_rate));
++	WARN_ON(clk_set_min_rate(hvs->disp_clk, core_rate));
++
++	drm_dbg(dev, "Core clock min rate %lu Hz, actual rate: %lu Hz\n",
++		core_rate, clk_get_rate(hvs->core_clk));
++}
++
++static bool vc4_atomic_needs_modeset(struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *new_crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
++		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
++			return true;
++
++	return false;
++}
++
+ static void vc4_atomic_commit_tail(struct drm_atomic_state *state)
+ {
+ 	struct drm_device *dev = state->dev;
+@@ -441,17 +473,15 @@
+ 	if (vc4->gen == VC4_GEN_5 && !vc4->firmware_kms) {
+ 		unsigned long state_rate = max(old_hvs_state->core_clock_rate,
+ 					       new_hvs_state->core_clock_rate);
+-		unsigned long core_rate = clamp_t(unsigned long, state_rate,
+-						  500000000, hvs->max_core_rate);
++		unsigned long core_rate = min_t(unsigned long, state_rate,
++						hvs->max_core_rate);
+ 
+-		drm_dbg(dev, "Raising the core clock at %lu Hz\n", core_rate);
+ 
+-		/*
+-		 * Do a temporary request on the core clock during the
+-		 * modeset.
+-		 */
+-		WARN_ON(clk_set_min_rate(hvs->core_clk, core_rate));
+-		WARN_ON(clk_set_min_rate(hvs->disp_clk, core_rate));
++		if (vc4_atomic_needs_modeset(state))
++			core_rate = clamp_t(unsigned long, state_rate,
++					    500000000, hvs->max_core_rate);
++
++		vc4_hvs_set_min_core_rate(hvs, core_rate);
+ 	}
+ 
+ 	drm_atomic_helper_commit_modeset_disables(dev, state);
+@@ -498,17 +528,11 @@
+ 						hvs->max_core_rate,
+ 						new_hvs_state->core_clock_rate);
+ 
+-		drm_dbg(dev, "Running the core clock at %lu Hz\n", core_rate);
+-
+ 		/*
+ 		 * Request a clock rate based on the current HVS
+ 		 * requirements.
+ 		 */
+-		WARN_ON(clk_set_min_rate(hvs->core_clk, core_rate));
+-		WARN_ON(clk_set_min_rate(hvs->disp_clk, core_rate));
+-
+-		drm_dbg(dev, "Core clock actual rate: %lu Hz\n",
+-			clk_get_rate(hvs->core_clk));
++		vc4_hvs_set_min_core_rate(hvs, core_rate);
+ 	}
+ }
+ 

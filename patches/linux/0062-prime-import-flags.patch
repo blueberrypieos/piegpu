@@ -1,0 +1,86 @@
+SPDX-License-Identifier: BSD-2-Clause AND MIT
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Forward explicit permissions through PRIME importer callbacks
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/drivers/gpu/drm/drm_prime.c
++++ b/drivers/gpu/drm/drm_prime.c
+@@ -26,9 +26,11 @@
+  *
+  */
+ /* Modified 2026-11-28: Import a DMA buffer held by the process (MIT). */
++/* Modified 2026-12-06: Forward explicit import flags through PRIME callbacks (MIT). */
+ 
+ 
+ #include <linux/export.h>
++#include <lkpi/pie_prime.h>
+ #include <linux/dma-buf.h>
+ #include <linux/rbtree.h>
+ #include <linux/module.h>
+@@ -288,9 +290,8 @@
+  *
+  * Returns 0 on success or a negative error code on failure.
+  */
+-int drm_gem_prime_dmabuf_to_handle(struct drm_device *dev,
+-				   struct drm_file *file_priv,
+-				   struct dma_buf *dma_buf, uint32_t *handle)
++int drm_gem_prime_dmabuf_to_handle_with_import(struct drm_device *dev,struct drm_file *file_priv,
++    struct dma_buf *dma_buf,u32 flags,pie_prime_import_fn importer,u32 *handle)
+ {
+ 	struct drm_gem_object *obj;
+ 	int ret;
+@@ -304,7 +305,9 @@
+ 
+ 	/* never seen this one, need to import */
+ 	mutex_lock(&dev->object_name_lock);
+-	if (dev->driver->gem_prime_import)
++	if (importer)
++        obj=importer(dev,dma_buf,flags);
++    else if (dev->driver->gem_prime_import)
+ 		obj = dev->driver->gem_prime_import(dev, dma_buf);
+ 	else
+ 		obj = drm_gem_prime_import(dev, dma_buf);
+@@ -347,6 +350,9 @@
+ 	mutex_unlock(&file_priv->prime.lock);
+ 	return ret;
+ }
++int drm_gem_prime_dmabuf_to_handle(struct drm_device *dev,struct drm_file *file_priv,struct dma_buf *buffer,u32 *handle)
++{ return drm_gem_prime_dmabuf_to_handle_with_import(dev,file_priv,buffer,0,NULL,handle); }
++
+ EXPORT_SYMBOL(drm_gem_prime_dmabuf_to_handle);
+ 
+ /**
+@@ -986,9 +992,8 @@
+  * Drivers must arrange to call drm_prime_gem_destroy() from their
+  * &drm_gem_object_funcs.free hook when using this function.
+  */
+-struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
+-					    struct dma_buf *dma_buf,
+-					    struct device *attach_dev)
++struct drm_gem_object *drm_gem_prime_import_dev_with_import(struct drm_device *dev,
++    struct dma_buf *dma_buf,struct device *attach_dev,u32 flags,pie_prime_sg_fn importer)
+ {
+ 	struct dma_buf_attachment *attach;
+ 	struct sg_table *sgt;
+@@ -1020,7 +1025,7 @@
+ 		goto fail_detach;
+ 	}
+ 
+-	obj = dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
++	obj = importer?importer(dev,attach,sgt,flags):dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
+ 	if (IS_ERR(obj)) {
+ 		ret = PTR_ERR(obj);
+ 		goto fail_unmap;
+@@ -1039,6 +1044,9 @@
+ 
+ 	return ERR_PTR(ret);
+ }
++struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,struct dma_buf *buffer,struct device *attach_dev)
++{ return drm_gem_prime_import_dev_with_import(dev,buffer,attach_dev,0,NULL); }
++
+ EXPORT_SYMBOL(drm_gem_prime_import_dev);
+ 
+ /**

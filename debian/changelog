@@ -1,0 +1,51 @@
+piegpu (1) blueberry-pie-os; urgency=medium
+
+  * Provide the vc4 display driver and the V3D and Panfrost GPU drivers for
+    pie-gpud as the bundles piegpu-vc4, piegpu-v3d and piegpu-panfrost in
+    /usr/lib/pie-gpud/drivers, on the shared library piegpu-core, built on
+    the driver ABI of piedisplay.
+  * Share GPU sessions across native driver adapters.
+  * Retain GPU memory charges through verified retirement.
+  * Verify Pi GPU and display clock enables by their state or rate, and skip
+    unrouted inherited pixel valves.
+  * Keep V3D powered through Pi 4 GPU collection while requests are queued.
+  * Back Panfrost buffers with scattered memory, report each GPU limit, and
+    keep Mali powered while clients present.
+  * Set up the vc4 console after the display service checks in, keep its mode
+    when display memory is short, and prefer smooth fallback modes.
+  * Release Mali storage per address space.
+  * Accept BGRA IOSurfaces as ARGB8888 for vc4 display planes.
+  * Offer the vc4 display to an owner while the console canvas does not fit,
+    and report the console's mode as current.
+  * Lower the vc4 HDMI clock out of WiFi channel 1, and report the refresh the
+    hardware runs.
+  * Swap the HUD asynchronously on BCM2712 when both HUD buffers share the
+    upper address word, and show no HUD there otherwise.
+  * Keep every connector mode for the display owner when the console steps down.
+  * Fail a Mali that refuses calls.
+  * Log GPU jobs whose inputs are not reached within 10 seconds. They keep
+    waiting until the input is reached or the session closes.
+  * Keep the vc4 display for its owner on a Pi 4 that booted without a
+    framebuffer, as on BCM2712 without console recovery.
+  * Publish the output timelines of finished GPU jobs while their client's
+    completion queue is full.
+  * Keep command-line, user-defined and cloned console modes within the
+    console size limit.
+  * Take part in the RK3566 graphics suspend step: drain Panfrost jobs with a
+    deadline, power the Mali down and unmap it before answering, and reset it
+    after the wake.
+  * Refuse the suspend when the Mali power-down does not finish, handle every
+    resume notice including a lost GPU after a refusal, and retry Mali power
+    calls that meet the suspend window.
+  * Free all retired V3D backing in one pause near the shared object limit,
+    and log one shared ENOSPC per limit and minute.
+  * Keep the vc4 display when PIEGfx refuses a console mode because there was
+    no video console since boot, so the display owner gets the outputs and
+    HDMI clock queries keep working after a restart.
+  * Answer a GPU suspend before Panfrost starts and after a GPU failure, and
+    disable the GPU interrupts and power the Mali down after a failure.
+  * Wait out a suspend that meets the first Panfrost start, and do not fail
+    the device for a start that met a Busy clock or a suspend notice.
+  * Report GPU collection pressure once a minute.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 06 Dec 2026 00:00:00 +0000

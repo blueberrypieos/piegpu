@@ -1,0 +1,359 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: verify GPU backing and PTE ownership before publishing MMU changes
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Date: 2026-11-26
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Count imported CPU mappings per job (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Serialize verified MMU updates (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -161,6 +162,9 @@
+ 	 */
+ 	struct drm_mm mm;
+ 	spinlock_t mm_lock;
++	struct mutex mmu_lock;
++	u64 mmu_pte_checks, mmu_job_checks;
++
+ 
+ 	/*
+ 	 * tmpfs instance used for shmem backed objects
+@@ -682,3 +686,5 @@
+ 
+ static inline int v3d_sysfs_init(struct device *dev) { return 0; }
+ static inline void v3d_sysfs_destroy(struct device *dev) { }
++
++void gpud_v3d_mmu_check_job(struct v3d_dev *v3d);
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2014-2018 Broadcom */
+ /* Modified 2026-11-28: Power V3D from probe without runtime PM and quiesce it at remove (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Initialize MMU validation locking and report validation counts (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -302,6 +303,9 @@
+ 	ret = drmm_mutex_init(dev, &v3d->cache_clean_lock);
+ 	if (ret)
+ 		return ret;
++	ret = drmm_mutex_init(dev, &v3d->mmu_lock);
++	if (ret)
++		return ret;
+ 	ret = drmm_mutex_init(dev, &v3d->power_lock);
+ 	if (ret)
+ 		return ret;
+@@ -354,6 +358,7 @@
+ 	for (q = 0; q < V3D_MAX_QUEUES; q++)
+ 		WARN_ON(v3d->queue[q].active_job);
+ 
++	drm_info(dev, "GPU MMU checked_pte_pages=%llu checked_jobs=%llu\n", v3d->mmu_pte_checks, v3d->mmu_job_checks);
+ 	drm_mm_takedown(&v3d->mm);
+ 
+ 	dma_free_coherent(v3d->drm.dev, 4096 * 1024, (void *)v3d->pt,
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Copyright (C) 2017-2018 Broadcom */
+ /* Modified 2026-11-28: Flush the MMU only while V3D is powered (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Verify DMA ownership, serialize PTE updates and require completed flushes (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D MMU
+@@ -21,6 +22,9 @@
+ 
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
++#include <linux/mm.h>
++#include <linux/dma-buf.h>
++#include "gpud_gpu_memory.h"
+ 
+ /* Note: All PTEs for the 64KB bigpage or 1MB superpage must be filled
+  * with the bigpage/superpage bit set.
+@@ -30,6 +34,82 @@
+ #define V3D_PTE_WRITEABLE BIT(29)
+ #define V3D_PTE_VALID BIT(28)
+ 
++static void gpud_mmu_validate_bo(struct v3d_bo *bo, bool mapped)
++{
++    struct drm_gem_shmem_object *shmem = &bo->base;
++    struct v3d_dev *v3d = to_v3d_dev(shmem->base.dev);
++    u64 pages = shmem->base.size >> V3D_MMU_PAGE_SHIFT;
++    u64 seen = 0;
++    struct scatterlist *sg;
++    unsigned int n;
++    u64 owner_address = 0, owner_length = 0;
++    if (!shmem->base.size || (shmem->base.size & 4095) || !bo->node.start ||
++        bo->node.start >= BIT(20) || pages != bo->node.size || pages > BIT(20) - bo->node.start || !shmem->sgt) {
++        dev_err(v3d->drm.dev, "GPU MMU range first=%llu pages=%llu node_pages=%llu size=%zu limit=%u sgt=%p expected nonzero aligned owned range\n",
++                bo->node.start, pages, bo->node.size, shmem->base.size, BIT(20), shmem->sgt);
++        panic("GPU MMU range validation failed");
++    }
++    if (shmem->base.import_attach) {
++        int result = gpud_gpu_surface_range(shmem->base.import_attach->dmabuf, &owner_address, &owner_length);
++        if (result || owner_length != shmem->base.size) {
++            dev_err(v3d->drm.dev, "GPU MMU import owner result=%d expected=0 address=%#llx bytes=%llu expected=%zu\n",
++                    result, owner_address, owner_length, shmem->base.size);
++            panic("GPU MMU import identity validation failed");
++        }
++    }
++    for_each_sgtable_dma_sg(shmem->sgt, sg, n) {
++        u64 bus = sg_dma_address(sg);
++        u64 logical = sg_phys(sg);
++        unsigned int length = sg_dma_len(sg);
++        if (shmem->base.import_attach && logical != owner_address + seen * 4096) {
++            dev_err(v3d->drm.dev, "GPU MMU import segment=%u logical=%#llx expected=%#llx offset=%llu owner_bytes=%llu\n",
++                    n, logical, owner_address + seen * 4096, seen * 4096, owner_length);
++            panic("GPU MMU import offset validation failed");
++        }
++        if (!length || (length & 4095) || (bus & 4095) || length / 4096 > pages - seen ||
++            gpud_gpu_validate_dma(logical, bus, length)) {
++            dev_err(v3d->drm.dev, "GPU MMU segment=%u logical=%#llx bus=%#llx bytes=%u seen=%llu expected_pages=%llu result=invalid expected=owned aligned coverage\n",
++                    n, logical, bus, length, seen, pages);
++            panic("GPU MMU backing validation failed");
++        }
++        for (unsigned int i = 0; i < length / 4096; i++) {
++            u32 index = bo->node.start + seen + i;
++            u32 actual = READ_ONCE(v3d->pt[index]);
++            u32 expected = V3D_PTE_WRITEABLE | V3D_PTE_VALID | ((bus >> 12) + i);
++            u32 groups = V3D_PTE_SUPERPAGE | V3D_PTE_BIGPAGE;
++            u32 group_pages = (actual & V3D_PTE_SUPERPAGE) ? 256 : (actual & V3D_PTE_BIGPAGE) ? 16 : 1;
++            u32 first = index & ~(group_pages - 1);
++            if ((!mapped && actual) || (mapped && ((actual & ~groups) != expected || (actual & groups) == groups))) {
++                dev_err(v3d->drm.dev, "GPU MMU PTE index=%u segment=%u word=%u actual=%#x expected=%#x mapped=%u group_flags=%#x group_mask=%#x\n",
++                        index, n, i, actual, mapped ? expected : 0, mapped, actual & groups, groups);
++                panic("GPU MMU PTE ownership validation failed");
++            }
++            if (mapped && group_pages > 1) {
++                if (first < bo->node.start + seen || first + group_pages > bo->node.start + seen + length / 4096 ||
++                    (((bus >> 12) + i) & (group_pages - 1)) != (index & (group_pages - 1))) {
++                    dev_err(v3d->drm.dev, "GPU MMU group first=%u pages=%u segment_first=%llu segment_pages=%u PFN=%#llx VA_page=%u expected aligned contained group\n",
++                            first, group_pages, bo->node.start + seen, length / 4096, (bus >> 12) + i, index);
++                    panic("GPU MMU large-page bounds validation failed");
++                }
++                if (index == first) for (u32 j = 1; j < group_pages; j++) {
++                    u32 flags = READ_ONCE(v3d->pt[first + j]) & groups;
++                    if (flags != (actual & groups)) {
++                        dev_err(v3d->drm.dev, "GPU MMU group index=%u flags=%#x expected=%#x first=%u pages=%u\n",
++                                first + j, flags, actual & groups, first, group_pages);
++                        panic("GPU MMU large-page flags validation failed");
++                    }
++                }
++            }
++        }
++        seen += length / 4096;
++    }
++    if (seen != pages) {
++        dev_err(v3d->drm.dev, "GPU MMU coverage pages=%llu expected=%llu first=%llu\n", seen, pages, bo->node.start);
++        panic("GPU MMU segment coverage failed");
++    }
++    v3d->mmu_pte_checks += seen;
++}
++
+ static bool v3d_mmu_is_aligned(u32 page, u32 page_address, size_t alignment)
+ {
+ 	return IS_ALIGNED(page, alignment >> V3D_MMU_PAGE_SHIFT) &&
+@@ -45,13 +125,15 @@
+ {
+ 	int ret;
+ 
++	mb();
+ 	V3D_WRITE(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSH |
+ 		  V3D_MMUC_CONTROL_ENABLE);
+ 
+ 	ret = wait_for(!(V3D_READ(V3D_MMUC_CONTROL) &
+ 			 V3D_MMUC_CONTROL_FLUSHING), 100);
+ 	if (ret) {
+-		dev_err(v3d->drm.dev, "MMUC flush wait idle failed\n");
++		dev_err(v3d->drm.dev, "MMUC flush control=%#x mask=%#x expected=0 result=%d expected=0\n",
++                        V3D_READ(V3D_MMUC_CONTROL), V3D_MMUC_CONTROL_FLUSHING, ret);
+ 		return ret;
+ 	}
+ 
+@@ -61,18 +143,20 @@
+ 	ret = wait_for(!(V3D_READ(V3D_MMU_CTL) &
+ 			 V3D_MMU_CTL_TLB_CLEARING), 100);
+ 	if (ret)
+-		dev_err(v3d->drm.dev, "MMU TLB clear wait idle failed\n");
++		dev_err(v3d->drm.dev, "MMU TLB control=%#x mask=%#x expected=0 result=%d expected=0\n",
++                        V3D_READ(V3D_MMU_CTL), V3D_MMU_CTL_TLB_CLEARING, ret);
++	mb();
+ 
+ 	return ret;
+ }
+ 
+-int v3d_mmu_flush_all(struct v3d_dev *v3d)
++static void gpud_mmu_flush(struct v3d_dev *v3d)
+ {
+ 	int ret;
+ 
+ 	/* Flush the PTs only if we're already awake */
+ 	if (!pm_runtime_get_if_active(v3d->drm.dev))
+-		return 0;
++		return;
+ 
+ 
+ 	mutex_lock(&v3d->power_lock);
+@@ -80,11 +164,40 @@
+ 	mutex_unlock(&v3d->power_lock);
+ 
+ 	v3d_pm_runtime_put(v3d);
+-	return ret;
++    if (ret) panic("GPU MMU flush failed result=%d expected=0; backing remains owned", ret);
++}
++
++int v3d_mmu_flush_all(struct v3d_dev *v3d)
++{
++    mutex_lock(&v3d->mmu_lock);
++    gpud_mmu_flush(v3d);
++    mutex_unlock(&v3d->mmu_lock);
++    return 0;
++}
++
++void gpud_v3d_mmu_check_job(struct v3d_dev *v3d)
++{
++    mutex_lock(&v3d->mmu_lock);
++    u32 base = V3D_READ(V3D_MMU_PT_PA_BASE);
++    u32 ctl = V3D_READ(V3D_MMU_CTL);
++    u32 cache = V3D_READ(V3D_MMUC_CONTROL);
++    if (!READ_ONCE(v3d->powered) || base != v3d->pt_paddr >> 12 ||
++        !(ctl & V3D_MMU_CTL_ENABLE) || !(cache & V3D_MMUC_CONTROL_ENABLE)) {
++        dev_err(v3d->drm.dev, "GPU MMU before job powered=%u expected=1 base=%#x expected=%#llx control=%#x required=%#x cache=%#x required=%#x\n",
++                v3d->powered, base, v3d->pt_paddr >> 12, ctl, V3D_MMU_CTL_ENABLE, cache, V3D_MMUC_CONTROL_ENABLE);
++        panic("GPU MMU hardware validation failed before job");
++    }
++    v3d->mmu_job_checks++;
++    mutex_unlock(&v3d->mmu_lock);
+ }
+ 
+ int v3d_mmu_set_page_table(struct v3d_dev *v3d)
+ {
++    mutex_lock(&v3d->mmu_lock);
++    if (gpud_gpu_validate_dma(virt_to_phys(v3d->pt), v3d->pt_paddr, 4096 * 1024) ||
++        gpud_gpu_validate_dma(virt_to_phys(v3d->mmu_scratch), v3d->mmu_scratch_paddr, 4096))
++        panic("GPU MMU table or scratch backing validation failed");
++    mb();
+ 	V3D_WRITE(V3D_MMU_PT_PA_BASE, v3d->pt_paddr >> V3D_MMU_PAGE_SHIFT);
+ 	V3D_WRITE(V3D_MMU_CTL,
+ 		  V3D_MMU_CTL_ENABLE |
+@@ -100,7 +213,10 @@
+ 		  V3D_MMU_ILLEGAL_ADDR_ENABLE);
+ 	V3D_WRITE(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_ENABLE);
+ 
+-	return v3d_mmu_flush_all_locked(v3d);
++    int ret = v3d_mmu_flush_all_locked(v3d);
++    if (ret) panic("GPU MMU setup flush result=%d expected=0", ret);
++    mutex_unlock(&v3d->mmu_lock);
++    return 0;
+ }
+ 
+ void v3d_mmu_insert_ptes(struct v3d_bo *bo)
+@@ -111,6 +227,8 @@
+ 	struct scatterlist *sgl;
+ 	unsigned int count;
+ 
++    mutex_lock(&v3d->mmu_lock);
++    gpud_mmu_validate_bo(bo, false);
+ 	for_each_sgtable_dma_sg(shmem_obj->sgt, sgl, count) {
+ 		dma_addr_t dma_addr = sg_dma_address(sgl);
+ 		u32 pfn = dma_addr >> V3D_MMU_PAGE_SHIFT;
+@@ -121,7 +239,10 @@
+ 			u32 page_address = page_prot | pfn;
+ 			unsigned int i, page_size;
+ 
+-			BUG_ON(pfn + V3D_PAGE_FACTOR >= BIT(24));
++			if (pfn >= BIT(24)) {
++				dev_err(v3d->drm.dev, "GPU MMU PFN=%#x expected<%#x\n", pfn, BIT(24));
++				panic("GPU MMU physical reach validation failed");
++			}
+ 
+ 			if (len >= SZ_1M &&
+ 			    v3d_mmu_is_aligned(page, page_address, SZ_1M)) {
+@@ -144,11 +265,10 @@
+ 		}
+ 	}
+ 
+-	WARN_ON_ONCE(page - bo->node.start !=
+-		     shmem_obj->base.size >> V3D_MMU_PAGE_SHIFT);
+-
+-	if (v3d_mmu_flush_all(v3d))
+-		dev_err(v3d->drm.dev, "MMU flush timeout\n");
++    mb();
++    gpud_mmu_validate_bo(bo, true);
++    gpud_mmu_flush(v3d);
++    mutex_unlock(&v3d->mmu_lock);
+ }
+ 
+ void v3d_mmu_remove_ptes(struct v3d_bo *bo)
+@@ -157,9 +277,13 @@
+ 	u32 npages = bo->base.base.size >> V3D_MMU_PAGE_SHIFT;
+ 	u32 page;
+ 
++    mutex_lock(&v3d->mmu_lock);
++    gpud_mmu_validate_bo(bo, true);
+ 	for (page = bo->node.start; page < bo->node.start + npages; page++)
+ 		v3d->pt[page] = 0;
+ 
+-	if (v3d_mmu_flush_all(v3d))
+-		dev_err(v3d->drm.dev, "MMU flush timeout\n");
++    mb();
++    gpud_mmu_validate_bo(bo, false);
++    gpud_mmu_flush(v3d);
++    mutex_unlock(&v3d->mmu_lock);
+ }
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2018 Broadcom */
+ /* Modified 2026-11-28: Propagate imported CPU-buffer mapping failures (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-11-26: Verify the shared MMU before every hardware queue submission (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -216,6 +217,8 @@
+ 		return NULL;
+ 	}
+ 
++	gpud_v3d_mmu_check_job(v3d);
++
+ 	/* Lock required around bin_job update vs
+ 	 * v3d_overflow_mem_work().
+ 	 */
+@@ -273,6 +276,8 @@
+ 		return NULL;
+ 	}
+ 
++	gpud_v3d_mmu_check_job(v3d);
++
+ 	v3d->queue[V3D_RENDER].active_job = &job->base;
+ 
+ 	/* Can we avoid this flush?  We need to be careful of
+@@ -321,6 +326,8 @@
+ 		return NULL;
+ 	}
+ 
++	gpud_v3d_mmu_check_job(v3d);
++
+ 	v3d->queue[V3D_TFU].active_job = &job->base;
+ 
+ 	fence = v3d_fence_create(v3d, V3D_TFU);
+@@ -369,6 +376,8 @@
+ 		return NULL;
+ 	}
+ 
++	gpud_v3d_mmu_check_job(v3d);
++
+ 
+ 	if (!V3D_GET_FIELD(job->args.cfg[0], V3D_CSD_QUEUED_CFG0_NUM_WGS_X) ||
+ 	    !V3D_GET_FIELD(job->args.cfg[1], V3D_CSD_QUEUED_CFG1_NUM_WGS_Y) ||

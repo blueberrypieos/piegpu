@@ -1,0 +1,163 @@
+SPDX-License-Identifier: BSD-2-Clause AND MIT
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Read connector modes only in full-size client probes, and keep tiled, command-line and clone picks within the probe size
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-10
+
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -8,6 +8,7 @@
+  */
+ /* Modified 2026-11-28: Use the whole retained console canvas when no output spans both maximum dimensions (MIT). */
+ /* Modified 2026-11-26: Keep probe order for the DRM client's fallback mode (MIT). */
++/* Modified 2026-12-10: Read connector modes only in full-size probes, and keep tiled, command-line and clone picks within the probe size (MIT). */
+ 
+ 
+ #include "gpud.h"
+@@ -126,11 +127,13 @@
+ }
+ 
+ static const struct drm_display_mode *
+-drm_connector_get_tiled_mode(struct drm_connector *connector)
++drm_connector_get_tiled_mode(struct drm_connector *connector, int width, int height)
+ {
+ 	const struct drm_display_mode *mode;
+ 
+ 	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->hdisplay > width || mode->vdisplay > height)
++			continue;
+ 		if (mode->hdisplay == connector->tile_h_size &&
+ 		    mode->vdisplay == connector->tile_v_size)
+ 			return mode;
+@@ -139,11 +142,13 @@
+ }
+ 
+ static const struct drm_display_mode *
+-drm_connector_fallback_non_tiled_mode(struct drm_connector *connector)
++drm_connector_fallback_non_tiled_mode(struct drm_connector *connector, int width, int height)
+ {
+ 	const struct drm_display_mode *mode;
+ 
+ 	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->hdisplay > width || mode->vdisplay > height)
++			continue;
+ 		if (mode->hdisplay == connector->tile_h_size &&
+ 		    mode->vdisplay == connector->tile_v_size)
+ 			continue;
+@@ -173,8 +178,23 @@
+ 	return gpud_connector_fallback_mode(connector, width, height);
+ }
+ 
++static unsigned int gpud_client_fill_modes(struct drm_connector *connector, int width, int height)
++{
++	const struct drm_display_mode *mode;
++	unsigned int count = 0;
++
++	if (width >= connector->dev->mode_config.max_width &&
++	    height >= connector->dev->mode_config.max_height)
++		return connector->funcs->fill_modes(connector, width, height);
++	if (connector->status != connector_status_connected)
++		return 0;
++	list_for_each_entry(mode, &connector->modes, head)
++		count++;
++	return count;
++}
++
+ static const struct drm_display_mode *
+-drm_connector_pick_cmdline_mode(struct drm_connector *connector)
++drm_connector_pick_cmdline_mode(struct drm_connector *connector, int width, int height)
+ {
+ 	const struct drm_cmdline_mode *cmdline_mode;
+ 	const struct drm_display_mode *mode;
+@@ -187,6 +207,8 @@
+ 	 */
+ 
+ 	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->hdisplay > width || mode->vdisplay > height)
++			continue;
+ 		if (mode->type & DRM_MODE_TYPE_USERDEF)
+ 			return mode;
+ 	}
+@@ -203,6 +225,8 @@
+ 	prefer_non_interlace = !cmdline_mode->interlace;
+ again:
+ 	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->hdisplay > width || mode->vdisplay > height)
++			continue;
+ 		/* check width/height */
+ 		if (mode->hdisplay != cmdline_mode->xres ||
+ 		    mode->vdisplay != cmdline_mode->yres)
+@@ -325,7 +349,7 @@
+ 			continue;
+ 
+ 		mode_replace(dev, &modes[i],
+-			     drm_connector_pick_cmdline_mode(connectors[i]));
++			     drm_connector_pick_cmdline_mode(connectors[i], width, height));
+ 		if (!modes[i]) {
+ 			can_clone = false;
+ 			break;
+@@ -361,6 +385,8 @@
+ 			continue;
+ 
+ 		list_for_each_entry(mode, &connectors[i]->modes, head) {
++			if (mode->hdisplay > width || mode->vdisplay > height)
++				continue;
+ 			if (drm_mode_match(mode, dmt_mode,
+ 					   DRM_MODE_MATCH_TIMINGS |
+ 					   DRM_MODE_MATCH_CLOCK |
+@@ -476,7 +502,7 @@
+ 
+ 		mode_type = "cmdline";
+ 		mode_replace(dev, &modes[i],
+-			     drm_connector_pick_cmdline_mode(connector));
++			     drm_connector_pick_cmdline_mode(connector, width, height));
+ 
+ 		if (!modes[i]) {
+ 			mode_type = "preferred";
+@@ -503,14 +529,14 @@
+ 			    connector->num_h_tile * connector->num_v_tile ||
+ 			    (connector->tile_h_loc == 0 &&
+ 			     connector->tile_v_loc == 0 &&
+-			     !drm_connector_get_tiled_mode(connector))) {
++			     !drm_connector_get_tiled_mode(connector, width, height))) {
+ 				mode_type = "non tiled";
+ 				mode_replace(dev, &modes[i],
+-					     drm_connector_fallback_non_tiled_mode(connector));
++					     drm_connector_fallback_non_tiled_mode(connector, width, height));
+ 			} else {
+ 				mode_type = "tiled";
+ 				mode_replace(dev, &modes[i],
+-					     drm_connector_get_tiled_mode(connector));
++					     drm_connector_get_tiled_mode(connector, width, height));
+ 			}
+ 		}
+ 
+@@ -725,7 +751,7 @@
+ 
+ 		mode_type = "cmdline";
+ 		mode_replace(dev, &modes[i],
+-			     drm_connector_pick_cmdline_mode(connector));
++			     drm_connector_pick_cmdline_mode(connector, width, height));
+ 
+ 		if (!modes[i]) {
+ 			mode_type = "preferred";
+@@ -754,7 +780,7 @@
+ 		    num_tiled_conns < connector->num_h_tile * connector->num_v_tile) {
+ 			mode_type = "non tiled";
+ 			mode_replace(dev, &modes[i],
+-				     drm_connector_fallback_non_tiled_mode(connector));
++				     drm_connector_fallback_non_tiled_mode(connector, width, height));
+ 		}
+ 		crtcs[i] = crtc;
+ 
+@@ -870,7 +896,7 @@
+ 
+ 	mutex_lock(&dev->mode_config.mutex);
+ 	for (i = 0; i < connector_count; i++)
+-		total_modes_count += connectors[i]->funcs->fill_modes(connectors[i], width, height);
++		total_modes_count += gpud_client_fill_modes(connectors[i], width, height);
+ 	if (!total_modes_count)
+ 		drm_dbg_kms(dev, "No connectors reported connected with modes\n");
+ 	drm_client_connectors_enabled(connectors, connector_count, enabled);
