@@ -181,11 +181,54 @@ lkpi_page_range_del(struct lkpi_page_range *r)
 	for (unsigned long i = 0; i < r->npages; i++)
 		hlist_del(&r->pages[i].lkpi_hash);
 	spin_unlock(&lkpi_pages_lock);
+	if (r->imported && r->va) {
+		gpud_gpu_memory_cpu_end(r->md);
+		r->va = NULL;
+	}
+}
+
+void *
+lkpi_map_page(const struct page *page, bool pin)
+{
+	struct lkpi_page_range *r = page->lkpi_range;
+	if (!r || !r->imported)
+		return page->lkpi_va;
+	unsigned long offset = (page - r->pages) << PAGE_SHIFT;
+	void *base = NULL;
+	if (pin) {
+		spin_lock(&lkpi_pages_lock);
+		base = r->va;
+		spin_unlock(&lkpi_pages_lock);
+		if (base)
+			return (char *)base + offset;
+	}
+	if (gpud_gpu_memory_cpu_map(r->md, &base))
+		return NULL;
+	if (pin) {
+		spin_lock(&lkpi_pages_lock);
+		bool pinned = r->va != NULL;
+		r->va = base;
+		spin_unlock(&lkpi_pages_lock);
+		if (pinned)
+			gpud_gpu_memory_cpu_end(r->md);
+	}
+	return (char *)base + offset;
+}
+
+void
+lkpi_unmap_page(const struct page *page)
+{
+	struct lkpi_page_range *r = page->lkpi_range;
+	if (r && r->imported)
+		gpud_gpu_memory_cpu_end(r->md);
 }
 
 struct page *
 lkpi_virt_to_page(const void *addr)
 {
+	phys_addr_t pa = lkpi_darwin_kvtophys(addr);
+	if (pa)
+		return lkpi_pfn_to_page(pa >> PAGE_SHIFT);
 	struct page *pg = NULL;
 	struct lkpi_page_range *r;
 	spin_lock(&lkpi_pages_lock);
@@ -229,7 +272,8 @@ void *
 lkpi_phys_to_virt(phys_addr_t pa)
 {
 	struct page *pg = lkpi_pfn_to_page(pa >> PAGE_SHIFT);
-	return pg ? (char *)pg->lkpi_va + offset_in_page(pa) : NULL;
+	void *base = pg ? page_address(pg) : NULL;
+	return base ? (char *)base + offset_in_page(pa) : NULL;
 }
 
 struct page *
@@ -304,10 +348,21 @@ void *
 vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
 {
 
-	if (count == 0 || pages == NULL || pages[0] == NULL || pages[0]->lkpi_va == NULL)
+	if (!count || !pages || !pages[0])
+		return NULL;
+	struct lkpi_page_range *r = pages[0]->lkpi_range;
+	if (r && r->imported) {
+		if (count > r->npages - (pages[0] - r->pages))
+			return NULL;
+		for (unsigned int i = 1; i < count; i++)
+			if (pages[i] != pages[0] + i)
+				return NULL;
+		return lkpi_map_page(pages[0], false);
+	}
+	if (!pages[0]->lkpi_va)
 		return NULL;
 	for (unsigned int i = 1; i < count; i++)
-		if ((char *)pages[i]->lkpi_va != (char *)pages[0]->lkpi_va + ((unsigned long)i << PAGE_SHIFT)) {
+		if (!pages[i] || (char *)pages[i]->lkpi_va != (char *)pages[0]->lkpi_va + ((unsigned long)i << PAGE_SHIFT)) {
 			pr_err("vmap of %u discontiguous pages: not supported\n", count);
 			return NULL;
 		}
@@ -317,6 +372,10 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot
 void
 vunmap(const void *addr)
 {
+	phys_addr_t pa = lkpi_darwin_kvtophys(addr);
+	struct page *page = pa ? lkpi_pfn_to_page(pa >> PAGE_SHIFT) : NULL;
+	if (page)
+		lkpi_unmap_page(page);
 }
 
 bool

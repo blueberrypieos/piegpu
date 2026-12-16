@@ -2,13 +2,14 @@ SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
 Copyright (c) 2026 The Blueberry Pie OS Authors
 
 Description: Keep process-facing native operations inside the driver
+ Hold the runtime power reference for the caller of pie_panfrost_wake.
 Author: Maxwell <Maxwell>
 Forwarded: not-needed
-Last-Update: 2026-12-06
+Last-Update: 2026-12-15
 
 --- /dev/null
 +++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,94 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Copyright (c) 2026 The Blueberry Pie OS Authors */
 +#include <linux/io.h>
@@ -61,9 +62,7 @@ Last-Update: 2026-12-06
 +    int error=pie_panfrost_error(device);
 +    if (error) return error;
 +    struct panfrost_device *native=device->dev_private;
-+    error=pm_runtime_resume_and_get(native->dev);
-+    if (!error) pm_runtime_put_autosuspend(native->dev);
-+    return error;
++    return pm_runtime_resume_and_get(native->dev);
 +}
 +int pie_panfrost_collect(struct drm_device *device,int force)
 +{

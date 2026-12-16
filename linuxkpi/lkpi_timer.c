@@ -5,6 +5,7 @@
 
 #include <linux/kernel.h>
 #include <linux/timer.h>
+#include <linux/rbtree.h>
 #include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
@@ -17,6 +18,7 @@
 
 static DEFINE_SPINLOCK(lkpi_timer_lock);
 static LIST_HEAD(lkpi_timers);
+static struct rb_root timer_addresses = RB_ROOT;
 static struct timer_list *lkpi_timer_running;
 static struct task_struct *lkpi_timer_task;
 static int lkpi_timer_event;
@@ -36,10 +38,17 @@ timer_init_key(struct timer_list *timer, void (*func)(struct timer_list *), unsi
 }
 
 static bool
+timer_address_less(struct rb_node *a, const struct rb_node *b)
+{
+	return (uintptr_t)a < (uintptr_t)b;
+}
+
+static bool
 timer_detach(struct timer_list *timer)
 {
 	if (timer->entry.next == NULL)
 		return false;
+	rb_erase(&timer->address_node, &timer_addresses);
 	list_del(&timer->entry);
 	timer->entry.next = NULL;
 	return true;
@@ -59,6 +68,7 @@ lkpi_timer_arm_ns(struct timer_list *timer, u64 deadline)
 		first = false;
 	}
 	list_add_tail(&timer->entry, &t->entry);
+	rb_add(&timer->address_node, &timer_addresses, timer_address_less);
 	spin_unlock(&lkpi_timer_lock);
 	if (first)
 		lkpi_darwin_wakeup(&lkpi_timer_event, 0);
@@ -195,11 +205,17 @@ lkpi_timer_free_check(const void *addr, size_t size)
 {
 	uintptr_t start = (uintptr_t)addr, end = start + size;
 	for (;;) {
-		struct timer_list *t, *found = NULL;
+		struct timer_list *found = NULL;
 		char what[160];
 		spin_lock(&lkpi_timer_lock);
-		list_for_each_entry(t, &lkpi_timers, entry) {
-			if ((uintptr_t)t >= start && (uintptr_t)t < end) {
+		struct rb_node *node = timer_addresses.rb_node;
+		while (node) {
+			struct timer_list *t = rb_entry(node, struct timer_list, address_node);
+			if ((uintptr_t)t < start)
+				node = node->rb_right;
+			else if ((uintptr_t)t >= end)
+				node = node->rb_left;
+			else {
 				found = t;
 				timer_describe(found, what, sizeof(what));
 				timer_detach(found);

@@ -18,6 +18,7 @@ struct lkpi_page_range {
 	void *md;
 	bool uncached;
 	bool pageable;
+	bool imported;
 };
 void lkpi_page_range_add(struct lkpi_page_range *r);
 void lkpi_page_range_del(struct lkpi_page_range *r);

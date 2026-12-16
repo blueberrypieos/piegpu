@@ -103,7 +103,12 @@ struct page *lkpi_pfn_to_page(unsigned long pfn);
 static inline unsigned long page_to_pfn(const struct page *page) { return page->lkpi_pa >> PAGE_SHIFT; }
 #define page_to_phys(page) ((page)->lkpi_pa)
 #define phys_to_page(pa) pfn_to_page((pa) >> PAGE_SHIFT)
-static inline void *page_address(const struct page *page) { return page->lkpi_va; }
+void *lkpi_map_page(const struct page *page, bool pin);
+void lkpi_unmap_page(const struct page *page);
+static inline void *page_address(const struct page *page)
+{
+	return page->lkpi_va ? page->lkpi_va : lkpi_map_page(page, true);
+}
 #define lowmem_page_address page_address
 struct page *lkpi_virt_to_page(const void *addr);
 #define virt_to_page(addr) lkpi_virt_to_page(addr)

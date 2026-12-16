@@ -8,15 +8,18 @@ Last-Update: 2026-12-08
 
 --- a/drivers/gpu/drm/panfrost/panfrost_device.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.c
-@@ -3,6 +3,7 @@
+@@ -3,9 +3,10 @@
  /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
  /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
  /* Modified 2026-12-06: Preserve runtime power management and propagate reset errors (GPL-2.0 section 2(a)). */
 +/* Modified 2026-12-08: Read managed clock and fixed supply metadata before GPU access (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-15: Restore Mali registers after a single power operation (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-16: Limit reports of slow and failed resumes (GPL-2.0 section 2(a)). */
  
  #include <linux/clk.h>
  #include <linux/reset.h>
-@@ -213,6 +214,21 @@
+ #include <linux/platform_device.h>
+@@ -215,6 +216,21 @@
  	INIT_LIST_HEAD(&pfdev->as_lru_list);
  	spin_lock_init(&pfdev->as_lock);
  	spin_lock_init(&pfdev->cycle_counter.lock);

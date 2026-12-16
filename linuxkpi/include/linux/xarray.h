@@ -14,17 +14,12 @@
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 
-struct lkpi_xa_slot {
-	unsigned long index;
-	void *entry;
-};
 struct xarray {
 	spinlock_t xa_lock;
 	struct lkpi_sleeplock lkpi_lock;
 	gfp_t xa_flags;
-	unsigned int count, cap;
-	struct lkpi_xa_slot *slots;
-	unsigned long next;
+	unsigned int count, shift;
+	struct lkpi_xa_node *root;
 };
 struct xa_limit {
 	u32 max;
@@ -65,7 +60,7 @@ static inline int xa_err(void *entry) { return xa_is_err(entry) ? (int)((long)en
 static inline bool xa_is_zero(const void *entry) { return unlikely(entry == XA_ZERO_ENTRY); }
 
 static inline void xa_init_flags(struct xarray *xa, gfp_t flags)
-{ spin_lock_init(&xa->xa_lock); xa->lkpi_lock.owner = 0; xa->xa_flags = flags; xa->count = xa->cap = 0; xa->slots = NULL; xa->next = 0; }
+{ spin_lock_init(&xa->xa_lock); xa->lkpi_lock.owner = 0; xa->xa_flags = flags; xa->count = xa->shift = 0; xa->root = NULL; }
 static inline void xa_init(struct xarray *xa) { xa_init_flags(xa, 0); }
 static inline bool xa_empty(const struct xarray *xa) { return READ_ONCE(xa->count) == 0; }
 static inline bool xa_marked(const struct xarray *xa, xa_mark_t mark) { return false; }

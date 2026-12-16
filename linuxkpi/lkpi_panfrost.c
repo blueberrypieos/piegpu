@@ -13,52 +13,55 @@
 #define PF_TABLE_BYTES 4096U
 #define PF_TABLE_COUNT (PF_TABLE_CHUNK / PF_TABLE_BYTES)
 #define PF_DIRECTORY_SIZE 8192U
-struct lkpi_panfrost_pool { struct list_head chunks; struct gpud_gpu_budget *budget; };
+struct lkpi_panfrost_pool {
+    struct list_head available;
+    struct gpud_gpu_budget *budget;
+    unsigned int chunks;
+};
+struct pf_directory {
+    uintptr_t key;
+    struct pf_chunk *chunk;
+    struct pf_directory *next, **prev;
+};
 struct pf_chunk {
     struct list_head link;
+    struct pf_directory cpu_entry,bus_entry;
     struct lkpi_panfrost_pool *pool;
     void *memory,*cpu;
     phys_addr_t bus;
     u64 used[(PF_TABLE_COUNT + 63) / 64];
     unsigned int live;
 };
-struct pf_directory { uintptr_t key; struct pf_chunk *chunk; unsigned int state; };
-static struct pf_directory cpu_directory[PF_DIRECTORY_SIZE],bus_directory[PF_DIRECTORY_SIZE];
+static struct pf_directory *cpu_directory[PF_DIRECTORY_SIZE],*bus_directory[PF_DIRECTORY_SIZE];
+static unsigned int directory_count;
 static DEFINE_MUTEX(pf_table_lock);
 static unsigned int directory_hash(uintptr_t key) { return (key^(key>>13)^(key>>27))&(PF_DIRECTORY_SIZE-1); }
-static struct pf_chunk *directory_find(struct pf_directory *directory,uintptr_t address)
+static struct pf_chunk *directory_find(struct pf_directory **directory,uintptr_t address)
 {
     uintptr_t key=address>>14;
-    unsigned int index=directory_hash(key);
-    for (unsigned int n=0;n<PF_DIRECTORY_SIZE;n++,index=(index+1)&(PF_DIRECTORY_SIZE-1)) {
-        struct pf_directory *entry=&directory[index];
-        if (!entry->state) return NULL;
-        if (entry->state==1 && entry->key==key) return entry->chunk;
-    }
+    for (struct pf_directory *e=directory[directory_hash(key)];e;e=e->next)
+        if (e->key==key) return e->chunk;
     return NULL;
 }
-static int directory_add(struct pf_directory *directory,uintptr_t address,struct pf_chunk *chunk)
+static void directory_add(struct pf_directory **directory,uintptr_t address,struct pf_chunk *chunk,struct pf_directory *entry)
 {
     uintptr_t key=address>>14;
-    unsigned int index=directory_hash(key);
-    for (unsigned int n=0;n<PF_DIRECTORY_SIZE;n++,index=(index+1)&(PF_DIRECTORY_SIZE-1)) {
-        struct pf_directory *entry=&directory[index];
-        if (entry->state==1) { if (entry->key==key) return -EEXIST; continue; }
-        *entry=(struct pf_directory){.key=key,.chunk=chunk,.state=1}; return 0;
-    }
-    return -ENOSPC;
+    struct pf_directory **head=&directory[directory_hash(key)];
+    *entry=(struct pf_directory){key,chunk,*head,head};
+    if (*head) (*head)->prev=&entry->next;
+    *head=entry;
 }
-static void directory_remove(struct pf_directory *directory,struct pf_chunk *chunk)
+static void directory_remove(struct pf_directory *entry)
 {
-    for (unsigned int i=0;i<PF_DIRECTORY_SIZE;i++) if (directory[i].state==1 && directory[i].chunk==chunk)
-        directory[i].state=2;
+    *entry->prev=entry->next;
+    if (entry->next) entry->next->prev=entry->prev;
 }
 struct lkpi_panfrost_pool *lkpi_panfrost_pool_create(struct gpud_gpu_budget *budget)
 {
     if (!budget) return NULL;
     struct lkpi_panfrost_pool *pool=kzalloc(sizeof(*pool),GFP_KERNEL);
     if (!pool) return NULL;
-    INIT_LIST_HEAD(&pool->chunks); pool->budget=budget; gpud_gpu_account_retain(budget);
+    INIT_LIST_HEAD(&pool->available); pool->budget=budget; gpud_gpu_account_retain(budget);
     return pool;
 }
 static struct pf_chunk *pool_chunk_create(struct lkpi_panfrost_pool *pool)
@@ -73,27 +76,30 @@ static struct pf_chunk *pool_chunk_create(struct lkpi_panfrost_pool *pool)
         lkpi_darwin_dma_address(NULL,lkpi_darwin_md_phys(chunk->memory,0),&bus) &&
         !(bus&16383) && bus<=gpud_gpu_dma_mask() && PF_TABLE_CHUNK-1<=gpud_gpu_dma_mask()-bus;
     chunk->bus=bus; chunk->pool=pool;
-    for (unsigned int i=0;valid && i<PF_TABLE_CHUNK;i+=16384)
-        valid=!directory_add(cpu_directory,(uintptr_t)chunk->cpu+i,chunk) && !directory_add(bus_directory,bus+i,chunk);
-    if (!valid) {
-        directory_remove(cpu_directory,chunk); directory_remove(bus_directory,chunk);
+    if (!valid || directory_count>=PF_DIRECTORY_SIZE || directory_find(cpu_directory,(uintptr_t)chunk->cpu) ||
+        directory_find(bus_directory,bus)) {
         lkpi_darwin_dma_free(chunk->memory); kfree(chunk); return NULL;
     }
-    list_add_tail(&chunk->link,&pool->chunks); return chunk;
+    directory_add(cpu_directory,(uintptr_t)chunk->cpu,chunk,&chunk->cpu_entry);
+    directory_add(bus_directory,bus,chunk,&chunk->bus_entry);
+    directory_count++;
+    pool->chunks++;
+    list_add_tail(&chunk->link,&pool->available);
+    return chunk;
 }
 void *lkpi_panfrost_pool_alloc(struct lkpi_panfrost_pool *pool,size_t size,gfp_t flags)
 {
     (void)flags;
     if (!pool || !size || size>PF_TABLE_BYTES) return NULL;
     mutex_lock(&pf_table_lock);
-    struct pf_chunk *chunk,*found=NULL;
-    list_for_each_entry(chunk,&pool->chunks,link) if (chunk->live<PF_TABLE_COUNT) { found=chunk; break; }
-    if (!found) found=pool_chunk_create(pool);
+    struct pf_chunk *found=list_empty(&pool->available)?pool_chunk_create(pool):
+        list_first_entry(&pool->available,struct pf_chunk,link);
     void *result=NULL;
     if (found) for (unsigned int i=0;i<PF_TABLE_COUNT;i++) {
         u64 bit=1ULL<<(i&63);
         if (found->used[i>>6]&bit) continue;
-        found->used[i>>6]|=bit; found->live++;
+        found->used[i>>6]|=bit;
+        if (++found->live==PF_TABLE_COUNT) list_del(&found->link);
         result=(char *)found->cpu+i*PF_TABLE_BYTES;
         memset(result,0,PF_TABLE_BYTES);
         lkpi_darwin_cache_flush_phys(lkpi_darwin_md_phys(found->memory,i*PF_TABLE_BYTES),PF_TABLE_BYTES);
@@ -104,7 +110,9 @@ void *lkpi_panfrost_pool_alloc(struct lkpi_panfrost_pool *pool,size_t size,gfp_t
 static void pool_chunk_free(struct pf_chunk *chunk)
 {
     list_del(&chunk->link);
-    directory_remove(cpu_directory,chunk); directory_remove(bus_directory,chunk);
+    directory_remove(&chunk->cpu_entry); directory_remove(&chunk->bus_entry);
+    directory_count--;
+    chunk->pool->chunks--;
     lkpi_darwin_dma_free(chunk->memory); kfree(chunk);
 }
 void lkpi_panfrost_pool_free(struct lkpi_panfrost_pool *pool,void *pages,size_t size)
@@ -115,7 +123,8 @@ void lkpi_panfrost_pool_free(struct lkpi_panfrost_pool *pool,void *pages,size_t 
     unsigned int index=offset/PF_TABLE_BYTES;
     if (!pool || !chunk || chunk->pool!=pool || !size || size>PF_TABLE_BYTES || offset>=PF_TABLE_CHUNK ||
         offset%PF_TABLE_BYTES || !(chunk->used[index>>6]&(1ULL<<(index&63)))) panic("Panfrost page-table pool release outside allocation");
-    chunk->used[index>>6]&=~(1ULL<<(index&63)); chunk->live--;
+    chunk->used[index>>6]&=~(1ULL<<(index&63));
+    if (chunk->live--==PF_TABLE_COUNT) list_add_tail(&chunk->link,&pool->available);
     if (!chunk->live) pool_chunk_free(chunk);
     mutex_unlock(&pf_table_lock);
 }
@@ -123,7 +132,7 @@ void lkpi_panfrost_pool_destroy(struct lkpi_panfrost_pool *pool)
 {
     if (!pool) return;
     mutex_lock(&pf_table_lock);
-    if (!list_empty(&pool->chunks)) panic("Panfrost page-table pool still owns tables");
+    if (pool->chunks) panic("Panfrost page-table pool still owns tables");
     mutex_unlock(&pf_table_lock);
     gpud_gpu_account_release(pool->budget); kfree(pool);
 }

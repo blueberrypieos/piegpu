@@ -40,6 +40,7 @@ struct address_space {
 	unsigned long nrpages;
 	gfp_t gfp_mask;
 	void *private_data;
+	struct pf_heap *lkpi_heap;
 };
 struct super_block {
 	void *s_fs_info;

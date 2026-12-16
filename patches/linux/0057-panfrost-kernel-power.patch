@@ -2,22 +2,26 @@ SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
 Copyright (c) 2026 The Blueberry Pie OS Authors
 
 Description: Preserve native GPU power management through kernel operations
+ Restore the Mali registers after one runtime power operation.
+ Limit reports of slow and failed resumes.
 Author: Maxwell <Maxwell>
 Forwarded: not-needed
-Last-Update: 2026-12-06
+Last-Update: 2026-12-16
 
 --- a/drivers/gpu/drm/panfrost/panfrost_device.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.c
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,10 @@
  // SPDX-License-Identifier: GPL-2.0
  /* Copyright 2018 Marty E. Plummer <hanetzer@startmail.com> */
  /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 +/* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
 +/* Modified 2026-12-06: Preserve runtime power management and propagate reset errors (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-15: Restore Mali registers after a single power operation (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-16: Limit reports of slow and failed resumes (GPL-2.0 section 2(a)). */
  
  #include <linux/clk.h>
  #include <linux/reset.h>
-@@ -9,6 +11,9 @@
+@@ -9,6 +13,9 @@
  #include <linux/pm_runtime.h>
  #include <linux/regulator/consumer.h>
  
@@ -27,7 +31,7 @@ Last-Update: 2026-12-06
  #include "panfrost_device.h"
  #include "panfrost_devfreq.h"
  #include "panfrost_features.h"
-@@ -18,6 +23,7 @@
+@@ -18,6 +25,7 @@
  #include "panfrost_mmu.h"
  #include "panfrost_perfcnt.h"
  
@@ -35,7 +39,7 @@ Last-Update: 2026-12-06
  static int panfrost_reset_init(struct panfrost_device *pfdev)
  {
  	pfdev->rstc = devm_reset_control_array_get_optional_exclusive(pfdev->dev);
-@@ -197,106 +203,35 @@
+@@ -197,106 +205,35 @@
  	return err;
  }
  
@@ -148,12 +152,12 @@ Last-Update: 2026-12-06
  }
  
  #define PANFROST_EXCEPTION(id) \
-@@ -399,143 +334,47 @@
+@@ -399,143 +336,60 @@
  	return false;
  }
  
 -void panfrost_device_reset(struct panfrost_device *pfdev)
-+int panfrost_device_reset(struct panfrost_device *pfdev)
++static int pie_panfrost_reset(struct panfrost_device *pfdev,unsigned int operation)
  {
 -	panfrost_gpu_soft_reset(pfdev);
 -
@@ -164,7 +168,15 @@ Last-Update: 2026-12-06
 +    if (error) return error;
 +    gpud_gpu_state_set(GPUD_GPU_RESETTING,0);
 +    lkpi_darwin_io_begin();
-+    error=lkpi_darwin_mali_power(2,NULL);
++    unsigned int state=GPUD_GPU_POWER_UNKNOWN;
++    error=lkpi_darwin_mali_power(operation,&state);
++    if (operation==GPUD_POWER_ON && error==-EBUSY && state==GPUD_GPU_POWER_OFF &&
++        !gpud_gpu_device_error() && !gpud_gpu_retirement_error()) {
++        int access=lkpi_darwin_io_end();
++        if (!access) return gpud_gpu_state_set(GPUD_GPU_SUSPENDED,0)?:-EBUSY;
++        pie_panfrost_fail(pfdev->ddev,access);
++        return access;
++    }
 +    if (!error) error=panfrost_gpu_soft_reset(pfdev);
 +    if (!error) error=panfrost_gpu_power_on(pfdev);
 +    if (!error) { panfrost_mmu_reset(pfdev); panfrost_job_enable_interrupts(pfdev); }
@@ -175,15 +187,20 @@ Last-Update: 2026-12-06
 +    return error;
 +}
 +
++int panfrost_device_reset(struct panfrost_device *pfdev)
++{
++    return pie_panfrost_reset(pfdev,GPUD_POWER_RESET);
++}
++
 +static int pie_panfrost_runtime_resume(struct device *dev)
 +{
 +    struct panfrost_device *pfdev=dev_get_drvdata(dev);
-+    int error=pie_panfrost_error(pfdev->ddev);
-+    if (error) return error;
-+    gpud_gpu_state_set(GPUD_GPU_RESETTING,0);
-+    error=lkpi_darwin_mali_power(0,NULL);
-+    if (!error) error=panfrost_device_reset(pfdev);
-+    if (error) pie_panfrost_fail(pfdev->ddev,error);
++    unsigned long long start=lkpi_darwin_uptime_ns();
++    int error=pie_panfrost_reset(pfdev,GPUD_POWER_ON);
++    static unsigned long long next_log;
++    unsigned long long now=lkpi_darwin_uptime_ns(),us=(now-start)/1000;
++    if ((error || us>=10000) && lkpi_log_due(&next_log,now))
++        dev_info(dev,"Mali resume us=%llu result=%d\n",us,error);
 +    return error;
 +}
 +static int pie_panfrost_runtime_suspend(struct device *dev)

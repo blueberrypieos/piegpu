@@ -1,3 +1,20 @@
+piegpu (2) blueberry-pie-os; urgency=medium
+
+  * Allow up to 16384 buffers per GPU session for Vulkan applications.
+  * Wake Mali before queuing work after idle. Retry once if a job times
+    out before the GPU starts it.
+  * Allow a later Mali open after a power request meets system suspend.
+  * Allow Mali sessions to close while the system sleeps. Release completed
+    jobs before unloading the driver on wake. Serialize job recovery and
+    system suspend.
+  * Accept V3D command lists that continue in another buffer at a higher
+    or lower address. Log the failing check when a list is rejected.
+  * Speed up imports for sessions with many GPU buffers.
+  * Map imported surfaces only while the CPU accesses them.
+  * Speed up GPU buffer removal and closing sessions with many Mali heaps.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 00:00:00 +0000
+
 piegpu (1) blueberry-pie-os; urgency=medium
 
   * Provide the vc4 display driver and the V3D and Panfrost GPU drivers for

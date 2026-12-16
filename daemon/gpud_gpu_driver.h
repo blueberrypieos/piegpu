@@ -10,12 +10,20 @@ struct file;
 struct dma_buf;
 struct gpud_gpu_budget;
 struct gpu_bo { u32 handle, identity; u64 address, size; bool heap, executable; };
+struct gpu_bo_slot {
+    struct gpu_bo bo;
+    unsigned short head[2], next[2];
+};
+struct gpu_bo_table {
+    struct gpu_bo_slot *slots;
+    u32 capacity, count, free_head;
+};
 struct gpu_perfmon { u32 id, counters; };
 struct gpu_job { struct dma_fence *fence,*dependency; void *timelines; u64 id, cookie, input_deadline; unsigned int reported; int resolved; struct dma_fence_cb wake; };
 struct gpu_session {
     struct list_head link;
     struct file *file;
-    struct gpu_bo bos[GPUD_GPU_MAX_BOS];
+    struct gpu_bo_table bos;
     struct gpu_perfmon perfmons[GPUD_GPU_MAX_QUERIES];
     u32 queries[GPUD_GPU_MAX_QUERIES];
     struct gpu_job jobs[GPUD_GPU_MAX_JOBS];

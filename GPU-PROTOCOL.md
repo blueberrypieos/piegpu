@@ -48,6 +48,13 @@ Invalid placement and exhausted address space return errors.
 
 V3D supports CL, TFU, CSD and CPU submissions. The fixed argument layouts
 match the native uapi. Client pointers are offsets into the bounded blob.
+V3D uses one device-wide page table. Command-list endpoint checks are
+sanity checks for trusted clients. The service checks the first and last
+bytes of each list. A chain can continue in a buffer at a higher or lower
+address. Only buffers named in the submission get references and reservation
+handling for that job. Clients must name every buffer used by the job,
+including intermediate buffers in a chain.
+
 Panfrost supports parameter queries, job-chain submission and sparse heaps.
 A job-chain address must lie within a declared ordinary BO. A sparse heap
 uses NOEXEC and ALLOC_ON_FAULT. Its backing grows in 2 MiB chunks.
@@ -107,13 +114,17 @@ one. A release or batch is logged when it fails, is refused or takes 10 ms or
 more. Counts of freed, batched, held and slow releases are logged at most once
 a minute while releases happen, and in total at shutdown.
 Resume restores the MMU and interrupts before a context can run.
+Panfrost retries a job once if it times out before the hardware starts it.
+A second timeout before start fails the job with ETIMEDOUT.
 On the RK3566 a system suspend first asks pie-gpud through PIEGfx.
+If job recovery holds the queues, pie-gpud refuses the suspend.
 The GPU service stops the Panfrost job queues and gives running jobs one second
 to finish. Queued jobs wait. If a job is still running, or a reset is pending,
 the queues restart and pie-gpud refuses the suspend. Otherwise it masks the
 Mali interrupts and powers the shader cores, tiler and L2 down. A power-down
-that does not finish refuses the suspend. Then it disables its lines and
-unmaps the registers before it answers. The service waits for the resume
+that does not finish refuses the suspend. After power-down it detaches the
+Mali address spaces, disables its interrupt lines and unmaps the registers
+before it answers. The service waits for the resume
 after every suspend notice, refused or not. If it touched the GPU, it then
 resets it, programs the MMU, unmasks the interrupts, maps the registers again
 and restarts the queues, whether or not the GPU was power-cycled. A GPU that
@@ -121,6 +132,10 @@ PIEGfx reports as lost fails the device, also when the suspend was refused or
 its resume came first. A Mali power call that PIEGfx answers Busy is retried
 for up to 3 s, so a power change that meets the suspend window waits for the
 resume.
+If the last session closes during suspend, the driver stops on resume.
+If a wake or job drain returns Busy at last close, the service keeps the
+driver loaded. Pending jobs keep their timeouts. Maintenance retries the
+stop after the idle delay. A new session can reuse the driver in the meantime.
 Before Panfrost first starts, the suspend is answered at once and the resume
 does nothing.
 A Mali clock lookup that PIEGfx answers Busy is retried for up to 3 s, as power

@@ -284,10 +284,76 @@ static int gpu_get_param(struct gpu_session *s,struct gpud_gpu_call *call,struct
     }
     return call_ioctl(s,DRM_IOCTL_V3D_GET_PARAM,&reply->args.param);
 }
-static struct gpu_bo *find_bo(struct gpu_session *s, u32 handle)
+enum bo_index { BO_HANDLE, BO_IDENTITY };
+_Static_assert(GPUD_GPU_MAX_SESSION_BOS<=65535,"BO slot index width");
+
+static unsigned short *bo_bucket(struct gpu_bo_table *t,enum bo_index index,u32 key)
 {
-    if (handle) for (unsigned int i=0;i<GPUD_GPU_MAX_BOS;i++) if (s->bos[i].handle==handle) return &s->bos[i];
-    return NULL;
+    u32 hash=(key^(key>>16))*0x9e3779b1U;
+    return &t->slots[hash%t->capacity].head[index];
+}
+static unsigned short *bo_link(struct gpu_bo_table *t,enum bo_index index,u32 key)
+{
+    unsigned short *link=bo_bucket(t,index,key);
+    while (*link) {
+        struct gpu_bo_slot *slot=&t->slots[*link-1];
+        if ((index==BO_HANDLE?slot->bo.handle:slot->bo.identity)==key) break;
+        link=&slot->next[index];
+    }
+    return link;
+}
+static struct gpu_bo *bo_lookup(struct gpu_bo_table *t,enum bo_index index,u32 key)
+{
+    if (!key || !t->count) return NULL;
+    unsigned int id=*bo_link(t,index,key);
+    return id?&t->slots[id-1].bo:NULL;
+}
+static struct gpu_bo *find_bo(struct gpu_session *s,u32 handle)
+{
+    return bo_lookup(&s->bos,BO_HANDLE,handle);
+}
+static void bo_insert(struct gpu_bo_table *t,struct gpu_bo bo)
+{
+    unsigned int id=t->free_head;
+    struct gpu_bo_slot *slot=&t->slots[id-1];
+    t->free_head=slot->next[BO_HANDLE];
+    slot->bo=bo;
+    unsigned short *head=bo_bucket(t,BO_HANDLE,bo.handle);
+    slot->next[BO_HANDLE]=*head;
+    *head=id;
+    if (bo.identity) {
+        head=bo_bucket(t,BO_IDENTITY,bo.identity);
+        slot->next[BO_IDENTITY]=*head;
+        *head=id;
+    }
+    t->count++;
+}
+static int bo_reserve(struct gpu_bo_table *t)
+{
+    if (t->free_head) return 0;
+    if (t->count>=GPUD_GPU_MAX_SESSION_BOS) return -ENOSPC;
+    u32 capacity=t->capacity?t->capacity*2:16;
+    if (capacity>GPUD_GPU_MAX_SESSION_BOS) capacity=GPUD_GPU_MAX_SESSION_BOS;
+    struct gpu_bo_table grown={.capacity=capacity,.free_head=1};
+    grown.slots=kcalloc(capacity,sizeof(*grown.slots),GFP_KERNEL);
+    if (!grown.slots) return -ENOMEM;
+    for (u32 i=1;i<capacity;i++) grown.slots[i-1].next[BO_HANDLE]=i+1;
+    for (u32 i=0;i<t->count;i++) bo_insert(&grown,t->slots[i].bo);
+    kfree(t->slots);
+    *t=grown;
+    return 0;
+}
+static void bo_remove(struct gpu_bo_table *t,struct gpu_bo *bo)
+{
+    unsigned short *link=bo_link(t,BO_HANDLE,bo->handle);
+    unsigned int id=*link;
+    struct gpu_bo_slot *slot=&t->slots[id-1];
+    *link=slot->next[BO_HANDLE];
+    if (bo->identity) *bo_link(t,BO_IDENTITY,bo->identity)=slot->next[BO_IDENTITY];
+    slot->bo=(struct gpu_bo){0};
+    slot->next[BO_HANDLE]=t->free_head;
+    t->free_head=id;
+    t->count--;
 }
 struct gpu_bo *gpud_gpu_find_bo(struct gpu_session *s,unsigned int handle) { return find_bo(s,handle); }
 static struct gpu_perfmon *find_perfmon(struct gpu_session *s,u32 id)
@@ -313,8 +379,8 @@ int gpud_gpu_open(unsigned int client_class,struct gpud_gpu_account *account,voi
     int error=gpud_gpu_device_error();
     if (!error) error=ops->start();
     int busy=gpud_platform_gpu_power_epoch()!=epoch;
-    if (error && !gpud_gpu_device_error() && busy) {
-        pr_info("GPU start met a suspend result=%d; not a device failure, the next open starts it again\n",error);
+    if (error && !gpud_gpu_device_error() && !gpud_gpu_retirement_error() && (busy || error==-EINPROGRESS)) {
+        pr_info("GPU start met a suspend result=%d, retry on next open\n",error);
         return -EBUSY;
     }
     if (error) gpud_gpu_state_set(GPUD_GPU_FAILED,error);
@@ -338,14 +404,21 @@ static bool extent(struct gpu_bo *bo,u64 offset,u64 bytes,u32 alignment)
 {
     return bo && !(offset&(alignment-1)) && offset<=bo->size && bytes<=bo->size-offset;
 }
-static bool gpu_address(struct gpu_session *s,const u32 *handles,u32 count,u32 address,u64 bytes,u32 alignment)
+static struct gpu_bo *gpu_address(struct gpu_session *s,const u32 *handles,u32 count,u32 address,u64 bytes,u32 alignment)
 {
-    if (!bytes || (address&(alignment-1))) return false;
+    if (!bytes || (address&(alignment-1))) return NULL;
     for (unsigned int i=0;i<count;i++) {
         struct gpu_bo *bo=find_bo(s,handles[i]);
-        if (bo && address>=bo->address && extent(bo,(u64)address-bo->address,bytes,alignment)) return true;
+        if (bo && address>=bo->address && extent(bo,(u64)address-bo->address,bytes,alignment)) return bo;
     }
-    return false;
+    return NULL;
+}
+static bool v3d_cl_valid(struct gpu_session *s,const struct gpud_gpu_call *call,u32 start,u32 end)
+{
+    if (!end || start==end) return false;
+    struct gpu_bo *first=gpu_address(s,call->bos,call->bo_count,start,1,1);
+    struct gpu_bo *last=gpu_address(s,call->bos,call->bo_count,end-1,1,1);
+    return first && last && (first!=last || start<end);
 }
 static int handles_valid(struct gpu_session *s,const u32 *handles,u32 count)
 {
@@ -532,11 +605,22 @@ static int v3d_check(struct gpu_session *s,struct gpud_gpu_call *call,unsigned i
         if (v->in_sync_bcl || v->in_sync_rcl || v->out_sync || v->extensions || (v->flags&DRM_V3D_SUBMIT_EXTENSION)) return -EOPNOTSUPP;
         if (v->pad || v->bo_handles || v->bo_handle_count!=call->bo_count || !call->bo_count || (v->flags&~DRM_V3D_SUBMIT_CL_FLUSH_CACHE)) return -EINVAL;
         if (v->perfmon_id && !find_perfmon(s,v->perfmon_id)) return -ENOENT;
-        if ((v->bcl_start || v->bcl_end) && (v->bcl_end<=v->bcl_start || !gpu_address(s,call->bos,call->bo_count,v->bcl_start,(u64)v->bcl_end-v->bcl_start,1))) return -EINVAL;
-        if (v->rcl_end<=v->rcl_start || !gpu_address(s,call->bos,call->bo_count,v->rcl_start,(u64)v->rcl_end-v->rcl_start,1)) return -EINVAL;
-        if (v->bcl_start!=v->bcl_end) {
-            if (!gpu_address(s,call->bos,call->bo_count,v->qma,v->qms,4) || !gpu_address(s,call->bos,call->bo_count,v->qts,64,4)) return -EINVAL;
-        } else if (v->qma || v->qms || v->qts) return -EINVAL;
+        const char *bad=NULL;
+        if ((v->bcl_start || v->bcl_end) && !v3d_cl_valid(s,call,v->bcl_start,v->bcl_end)) bad="bcl";
+        else if (!v3d_cl_valid(s,call,v->rcl_start,v->rcl_end)) bad="rcl";
+        else if (v->bcl_start!=v->bcl_end && !gpu_address(s,call->bos,call->bo_count,v->qma,v->qms,4)) bad="qma";
+        else if (v->bcl_start!=v->bcl_end && !gpu_address(s,call->bos,call->bo_count,v->qts,64,4)) bad="qts";
+        else if (v->bcl_start==v->bcl_end && (v->qma || v->qms || v->qts)) bad="tile";
+        if (bad) {
+            static unsigned long long next_log;
+            if (!lkpi_log_due(&next_log,lkpi_darwin_uptime_ns())) return -EINVAL;
+            pr_err("V3D CL rejected %s bcl=%x-%x rcl=%x-%x qma=%x qms=%x qts=%x bos=%u\n",bad,v->bcl_start,v->bcl_end,v->rcl_start,v->rcl_end,v->qma,v->qms,v->qts,call->bo_count);
+            for (unsigned int i=0;i<call->bo_count && i<16;i++) {
+                struct gpu_bo *bo=find_bo(s,call->bos[i]);
+                if (bo) pr_err("V3D CL bo %u handle=%u address=%llx size=%llx\n",i,bo->handle,(unsigned long long)bo->address,(unsigned long long)bo->size);
+            }
+            return -EINVAL;
+        }
         v->bo_handles=(uintptr_t)call->bos;
         *command=DRM_IOCTL_V3D_SUBMIT_CL;
         break;
@@ -590,7 +674,15 @@ static int submit(struct gpu_session *s,struct gpud_gpu_call *call,const unsigne
 {
     struct gpu_job *job=NULL;
     for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) if (!s->jobs[i].fence) { job=&s->jobs[i]; break; }
-    if (!job) return -ENOSPC;
+    if (!job) {
+        static unsigned long long next_log;
+        if (!lkpi_log_due(&next_log,lkpi_darwin_uptime_ns())) return -ENOSPC;
+        unsigned int done=0;
+        for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) done+=!!dma_fence_is_signaled(s->jobs[i].fence);
+        pr_err("GPU jobs full session=%llu occupied=%u pending=%u signaled=%u\n",
+            (unsigned long long)call->session,GPUD_GPU_MAX_JOBS,GPUD_GPU_MAX_JOBS-done,done);
+        return -ENOSPC;
+    }
     unsigned int command=0;
     struct gpud_gpu_extension *cpu=NULL;
     int error=driver_ops()->check(s,call,&command,&cpu);
@@ -728,15 +820,11 @@ static int import_surface_once(struct gpu_session *s,struct gpud_gpu_call *call,
     unsigned int flags=call->args.values[0];
     unsigned int identity=surface?surface->identity:0;
     if (!identity) return -EINVAL;
-    struct gpu_bo *slot=NULL;
-    for (unsigned int i=0;i<GPUD_GPU_MAX_BOS;i++) {
-        struct gpu_bo *bo=&s->bos[i];
-        if (!bo->handle) { if (!slot) slot=bo; continue; }
-        if (bo->identity!=identity) continue;
+    struct gpu_bo *bo=bo_lookup(&s->bos,BO_IDENTITY,identity);
+    if (bo) {
         if (bo->executable!=!!flags) return -EINVAL;
         reply->handle=bo->handle; reply->address=bo->address; reply->length=bo->size; return 0;
     }
-    if (!slot) return -ENOSPC;
     u64 size=surface->size;
     if (!size) return -EINVAL;
     struct gpud_gpu_memory_limits limits;
@@ -744,6 +832,8 @@ static int import_surface_once(struct gpu_session *s,struct gpud_gpu_call *call,
     if (size>limits.allocation_bytes) return -E2BIG;
     int admitted=driver_ops()->check_import(flags,size);
     if (admitted) return admitted;
+    int reserved=bo_reserve(&s->bos);
+    if (reserved) return reserved;
     *limit="shared_surface_backing";
     struct dma_buf *buffer=gpud_gpu_surface_export(surface->port,identity);
     if (IS_ERR(buffer)) return PTR_ERR(buffer);
@@ -756,8 +846,8 @@ static int import_surface_once(struct gpu_session *s,struct gpud_gpu_call *call,
     error=driver_ops()->import(s,buffer,flags,&imported);
     dma_buf_put(buffer);
     if (error) return error;
-    *slot=imported; s->bytes+=size;
-    reply->handle=slot->handle; reply->address=slot->address; reply->length=slot->size;
+    bo_insert(&s->bos,imported); s->bytes+=size;
+    reply->handle=imported.handle; reply->address=imported.address; reply->length=imported.size;
     return 0;
 }
 static int import_surface(struct gpu_session *s,struct gpud_gpu_call *call,const struct gpud_gpu_surface_ref *surface,struct gpud_gpu_result_data *reply)
@@ -771,7 +861,7 @@ static int import_surface(struct gpu_session *s,struct gpud_gpu_call *call,const
         if (!reclaimed) break;
         error=import_surface_once(s,call,surface,reply,&limit);
     }
-    if (error==-ENOSPC) pr_err("GPU import ENOSPC limit=%s surface=%u live_bytes=%llu max_bos=%u\n",limit,surface->port,(unsigned long long)s->bytes,GPUD_GPU_MAX_BOS);
+    if (error==-ENOSPC) pr_err("GPU import ENOSPC limit=%s surface=%u live_bytes=%llu max_bos=%u\n",limit,surface->port,(unsigned long long)s->bytes,GPUD_GPU_MAX_SESSION_BOS);
     return error;
 }
 static int v3d_extra(struct gpu_session *s,struct gpud_gpu_call *call,struct gpud_gpu_result_data *reply)
@@ -860,16 +950,19 @@ static int gpu_call(void *handle,struct gpud_gpu_call *call,const struct gpud_gp
         int error=call_ioctl(s,DRM_IOCTL_GEM_CLOSE,&close);
         if (!error) {
             if (!bo->heap) s->bytes-=bo->size;
-            *bo=(struct gpu_bo){0};
+            bo_remove(&s->bos,bo);
         }
         return error?:gpud_gpu_retirement_error();
     }
     case GPUD_GPU_PANFROST_CREATE_HEAP: {
-        struct gpu_bo *slot=NULL;
-        for (unsigned int i=0;i<GPUD_GPU_MAX_BOS;i++) if (!s->bos[i].handle) { slot=&s->bos[i]; break; }
-        if (!slot) return -ENOSPC;
-        int error=driver_ops()->heap(s,call,slot);
-        if (!error) { reply->handle=slot->handle; reply->address=slot->address; reply->length=slot->size; }
+        int error=bo_reserve(&s->bos);
+        if (error) return error;
+        struct gpu_bo heap={0};
+        error=driver_ops()->heap(s,call,&heap);
+        if (!error) {
+            bo_insert(&s->bos,heap);
+            reply->handle=heap.handle; reply->address=heap.address; reply->length=heap.size;
+        }
         return error;
     }
     default: return driver_ops()->extra(s,call,reply);
@@ -1219,6 +1312,8 @@ int gpud_gpu_close(void *handle)
 {
     struct gpu_session *s=handle;
     if (!gpud_gpu_idle(s)) return -EBUSY;
+    kfree(s->bos.slots);
+    s->bos=(struct gpu_bo_table){0};
     int failed=gpud_gpu_device_error();
     if (failed) {
         list_del(&s->link); list_add_tail(&s->link,&failed_sessions); users--;
@@ -1248,7 +1343,7 @@ void gpud_gpu_stats(struct gpud_gpu_stats *stats)
     stats->sessions=users;
     struct gpu_session *s;
     list_for_each_entry(s,&sessions,link) {
-        for (unsigned int i=0;i<GPUD_GPU_MAX_BOS;i++) stats->bos+=!!s->bos[i].handle;
+        stats->bos+=s->bos.count;
         for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) stats->jobs+=!!s->jobs[i].fence;
     }
     driver_ops()->stats(stats);

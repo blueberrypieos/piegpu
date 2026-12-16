@@ -25,5 +25,7 @@ int pie_panfrost_import(struct drm_device *,struct drm_file *,struct dma_buf *,u
 void pie_panfrost_reach(struct panfrost_mmu *,struct sg_table *,int);
 int pie_panfrost_system_suspend(struct drm_device *,unsigned long long);
 int pie_panfrost_system_resume(struct drm_device *,unsigned int);
-void pie_panfrost_job_queues(struct panfrost_device *,int);
+int pie_panfrost_job_queues(struct panfrost_device *,int);
+void pie_panfrost_mmu_detach(struct panfrost_device *);
+int pie_panfrost_job_drain(struct panfrost_device *);
 #endif

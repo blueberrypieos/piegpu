@@ -41,7 +41,8 @@ _Static_assert(sizeof(struct gpud_gpu_get_param)==sizeof(struct drm_panfrost_get
 static struct drm_device *pf_gpu;
 static struct drm_minor *pf_render;
 static unsigned int pf_stage;
-static int pf_error;
+static int pf_error, pf_suspending;
+static unsigned long long pf_stop_retry;
 int lkpi_module_init_drm_sched_fence_slab_init(void);
 void lkpi_module_exit_drm_sched_fence_slab_fini(void);
 int lkpi_module_init_panfrost_driver_init(void);
@@ -51,9 +52,21 @@ static int pf_ioctl(struct gpu_session *s,unsigned int op,void *data)
 static int pf_stop(int force)
 {
     if (gpud_gpu_device_error()) return -EIO;
-    (void)force;
-    if (gpud_gpu_session_count()) return -EBUSY;
-    if (pf_gpu) { int error=pie_panfrost_wake(pf_gpu); if (error) return error; }
+    if (pf_suspending || gpud_gpu_session_count()) return -EBUSY;
+    pf_stop_retry=0;
+    if (pf_gpu) {
+        int error=pie_panfrost_wake(pf_gpu);
+        if (!error) {
+            error=pie_panfrost_job_drain(pf_gpu->dev_private);
+            pm_runtime_put_autosuspend(pf_gpu->dev);
+        }
+        if (!force && error==-EBUSY && !gpud_gpu_device_error() && !gpud_gpu_retirement_error()) {
+            pf_stop_retry=lkpi_darwin_uptime_ns()+GPUD_PANFROST_IDLE_MS*1000000ULL;
+            return 0;
+        }
+        if (error) return error;
+        gpud_gpu_surface_flush(); rcu_barrier();
+    }
     gpud_gpu_reach_register(NULL);
     if (pf_stage>=4) { gpud_minors_lock(); lkpi_module_exit_panfrost_driver_exit(); gpud_minors_unlock(); }
     pf_gpu=NULL; pf_render=NULL;
@@ -76,10 +89,12 @@ static int pf_start(void)
 {
     if (gpud_gpu_device_error()) return -EIO;
     if (pf_error || gpud_gpu_retirement_error()) return pf_error?:gpud_gpu_retirement_error();
-    if (pf_gpu) return 0;
+    if (pf_gpu) { pf_stop_retry=0; return 0; }
     if (!gpud_graphics_ready()) return -ENODEV;
     unsigned int state=GPUD_GPU_POWER_UNKNOWN;
     int error=lkpi_darwin_mali_power(GPUD_POWER_ON,&state);
+    if (error==-EBUSY && state==GPUD_GPU_POWER_OFF && !gpud_gpu_device_error() && !gpud_gpu_retirement_error())
+        return -EINPROGRESS;
     if (error && (state!=GPUD_GPU_POWER_ON || gpud_gpu_retirement_error())) return error;
     pf_stage=1;
     if (error) goto fail;
@@ -139,8 +154,15 @@ static int pf_submit(struct gpu_session *s,struct gpud_gpu_call *call,unsigned i
     struct gpud_gpu_panfrost_submit *args=&call->args.panfrost_submit;
     args->bo_handles=(uintptr_t)call->bos; args->out_sync=output;
     args->in_syncs=input?(uintptr_t)&input:0; args->in_sync_count=!!input;
+    int error=pie_panfrost_wake(pf_gpu);
+    if (error) return error;
     lkpi_darwin_cache_flush_phys(0,0);
-    return pf_ioctl(s,command,args);
+    error=pf_ioctl(s,command,args);
+    pm_runtime_put_autosuspend(pf_gpu->dev);
+    static unsigned long long next_log;
+    if (error && lkpi_log_due(&next_log,lkpi_darwin_uptime_ns()))
+        pr_err("Mali submit ioctl session=%llu result=%d\n",(unsigned long long)call->session,error);
+    return error;
 }
 static int pf_param(struct gpu_session *s,struct gpud_gpu_call *call,struct gpud_gpu_result_data *reply)
 {
@@ -194,12 +216,18 @@ static void pf_close(struct gpu_session *s) { lkpi_file_put(s->file); }
 static int pf_closed(int error)
 {
     gpud_gpu_surface_flush(); rcu_barrier();
-    return error?:gpud_gpu_session_count()?0:pf_stop(0);
+    if (error || gpud_gpu_session_count() || pf_suspending) return error;
+    return pf_stop(0);
 }
 static int pf_collect(void)
 {
     if (gpud_gpu_device_error()) return -EIO;
     if (pf_error) return pf_error;
+    if (pf_stop_retry) {
+        int error=gpud_gpu_retirement_error();
+        if (error || pf_suspending || lkpi_darwin_uptime_ns()<pf_stop_retry) return error;
+        return pf_stop(0);
+    }
     gpud_gpu_surface_flush(); rcu_barrier();
     if (!pf_gpu) return gpud_gpu_retirement_error();
     int force=gpud_gpu_retirement_pending() && gpud_gpu_reclaim_pressure();
@@ -208,6 +236,7 @@ static int pf_collect(void)
 static unsigned long long pf_due(unsigned long long now)
 {
     if (!pf_gpu) return ~0ULL;
+    if (pf_stop_retry) return pf_stop_retry;
     if (gpud_gpu_retirement_pending()) return now;
     if (pm_runtime_status_suspended(pf_gpu->dev)) return ~0ULL;
     return lkpi_pm_runtime_due(pf_gpu->dev,now);
@@ -242,9 +271,21 @@ static int pf_suspend(unsigned long long deadline)
         pr_info("pie-gpud: GPU suspend with the GPU failed: Mali released result=%d; PIEGfx decides\n",released);
         return 0;
     }
+    pf_suspending=pf_gpu!=NULL;
     return pf_gpu?pie_panfrost_system_suspend(pf_gpu,deadline):0;
 }
-static int pf_resume(unsigned int flags) { return pf_gpu?pie_panfrost_system_resume(pf_gpu,flags):0; }
+static int pf_resume(unsigned int flags)
+{
+    pf_suspending=0;
+    if (!pf_gpu) return 0;
+    int error=pie_panfrost_system_resume(pf_gpu,flags);
+    if (gpud_gpu_session_count()) return error;
+    if (error || pf_failed()) {
+        int released=lkpi_darwin_mali_power(GPUD_POWER_OFF,NULL);
+        return error?:released;
+    }
+    return pf_stop(0);
+}
 const struct gpud_gpu_driver_ops gpud_panfrost_ops={
     .error=pf_session_error,.initialize=pf_initialize,.due=pf_due,.start=pf_start,.stop=pf_stop,.open=pf_open,.close=pf_close,.closed=pf_closed,
     .check_import=pf_check_import,.import=pf_import,.check=pf_check,.submit=pf_submit,.param=pf_param,.heap=pf_heap,.extra=pf_extra,

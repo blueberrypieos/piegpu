@@ -13,17 +13,76 @@
 #include "gpud_gpu_address.h"
 #include <lkpi/panfrost.h>
 struct gpu_surface {
-    struct list_head entry;
+    struct gpu_surface *next, **prev;
     struct work_struct release;
     struct dma_buf *buffer;
     struct gpud_gpu_memory memory;
     struct lkpi_page_range range;
     struct page pages[];
 };
-static LIST_HEAD(surface_cache);
+struct surface_index {
+    struct gpu_surface **buckets;
+    unsigned int capacity, count;
+};
+static struct surface_index surface_cache;
 static DEFINE_SPINLOCK(surface_lock);
 static DEFINE_MUTEX(import_lock);
 static struct workqueue_struct *release_queue;
+
+static unsigned int surface_bucket(unsigned int identity)
+{
+    unsigned int hash=identity*2654435769U;
+    return (hash^(hash>>16))&(surface_cache.capacity-1);
+}
+static void surface_insert(struct gpu_surface *surface)
+{
+    struct gpu_surface **head=&surface_cache.buckets[surface_bucket(surface->memory.identity)];
+    surface->prev=head;
+    surface->next=*head;
+    if (*head) (*head)->prev=&surface->next;
+    *head=surface;
+    surface_cache.count++;
+}
+static void surface_remove(struct gpu_surface *surface)
+{
+    *surface->prev=surface->next;
+    if (surface->next) surface->next->prev=surface->prev;
+    surface_cache.count--;
+}
+static int surface_reserve(void)
+{
+    spin_lock(&surface_lock);
+    unsigned int size=surface_cache.capacity;
+    int full=surface_cache.count==size;
+    spin_unlock(&surface_lock);
+    if (!full) return 0;
+    if (size>UINT_MAX/2) return -ENOMEM;
+    unsigned int capacity=size?size*2:64;
+    struct gpu_surface **buckets=kcalloc(capacity,sizeof(*buckets),GFP_KERNEL);
+    if (!buckets) return -ENOMEM;
+    spin_lock(&surface_lock);
+    struct gpu_surface **old=surface_cache.buckets;
+    surface_cache=(struct surface_index){.buckets=buckets,.capacity=capacity};
+    for (unsigned int i=0;i<size;i++) {
+        for (struct gpu_surface *surface=old[i],*next;surface;surface=next) {
+            next=surface->next;
+            surface_insert(surface);
+        }
+    }
+    spin_unlock(&surface_lock);
+    kfree(old);
+    return 0;
+}
+static void surface_cache_fini(void)
+{
+    spin_lock(&surface_lock);
+    unsigned int count=surface_cache.count;
+    struct gpu_surface **buckets=surface_cache.buckets;
+    surface_cache=(struct surface_index){0};
+    spin_unlock(&surface_lock);
+    if (count) panic("GPU release queue teardown cached_surfaces=%u expected=0",count);
+    kfree(buckets);
+}
 int gpud_gpu_surface_init(void)
 {
     if (release_queue) return 0;
@@ -38,12 +97,7 @@ void gpud_gpu_surface_fini(void)
 {
     if (!release_queue) return;
     gpud_gpu_surface_flush();
-    unsigned int count=0;
-    struct gpu_surface *surface;
-    spin_lock(&surface_lock);
-    list_for_each_entry(surface,&surface_cache,entry) count++;
-    spin_unlock(&surface_lock);
-    if (count) panic("GPU release queue teardown cached_surfaces=%u expected=0",count);
+    surface_cache_fini();
     destroy_workqueue(release_queue);
     release_queue=NULL;
 }
@@ -77,9 +131,10 @@ static void surface_unmap(struct dma_buf_attachment *attach, struct sg_table *ta
 static int surface_vmap(struct dma_buf *buffer, struct iosys_map *map)
 {
     struct gpu_surface *surface = buffer->priv;
-    int error=lkpi_errno_from_bsd(gpud_gpu_memory_cpu_begin(surface->memory.handle));
+    void *pixels=NULL;
+    int error=lkpi_errno_from_bsd(gpud_gpu_memory_cpu_map(surface->memory.handle,&pixels));
     if (error) return error;
-    iosys_map_set_vaddr(map, surface->memory.pixels);
+    iosys_map_set_vaddr(map, pixels);
     return 0;
 }
 static void surface_vunmap(struct dma_buf *buffer, struct iosys_map *map)
@@ -99,7 +154,7 @@ static void surface_release(struct dma_buf *buffer)
 {
     struct gpu_surface *surface = buffer->priv;
     spin_lock(&surface_lock);
-    list_del(&surface->entry);
+    surface_remove(surface);
     spin_unlock(&surface_lock);
     if (!release_queue) panic("GPU surface release queue=%p expected non-NULL",release_queue);
     queue_work(release_queue, &surface->release);
@@ -145,8 +200,8 @@ void *gpud_gpu_surface_export(unsigned int port, unsigned int identity)
     if (!identity) return ERR_PTR(-EINVAL);
     mutex_lock(&import_lock);
     spin_lock(&surface_lock);
-    struct gpu_surface *surface;
-    list_for_each_entry(surface, &surface_cache, entry) {
+    struct gpu_surface *surface=surface_cache.capacity?surface_cache.buckets[surface_bucket(identity)]:NULL;
+    for (;surface;surface=surface->next) {
         if (surface->memory.identity == identity && file_ref_get(&surface->buffer->file->f_ref)) {
             struct dma_buf *buffer = surface->buffer;
             spin_unlock(&surface_lock);
@@ -157,17 +212,23 @@ void *gpud_gpu_surface_export(unsigned int port, unsigned int identity)
         }
     }
     spin_unlock(&surface_lock);
-    struct gpud_gpu_memory memory;
-    int error=lkpi_errno_from_bsd(gpud_gpu_memory_import(port,&memory));
+    int error=surface_reserve();
     if (error) { mutex_unlock(&import_lock); return ERR_PTR(error); }
+    struct gpud_gpu_memory memory;
+    error=lkpi_errno_from_bsd(gpud_gpu_memory_import_dma(port,&memory));
+    if (error) { mutex_unlock(&import_lock); return ERR_PTR(error); }
+    if (memory.identity!=identity || !memory.length || (memory.length&(PAGE_SIZE-1))) {
+        mutex_unlock(&import_lock);
+        gpud_platform_memory_free(memory.handle);
+        return ERR_PTR(-EINVAL);
+    }
     unsigned long pages = memory.length >> PAGE_SHIFT;
     surface = kzalloc(struct_size(surface, pages, pages), GFP_KERNEL);
     if (!surface) { mutex_unlock(&import_lock); gpud_platform_memory_free(memory.handle); return ERR_PTR(-ENOMEM); }
     surface->memory = memory;
-    surface->range = (struct lkpi_page_range){ .va = memory.pixels, .npages = pages,
+    surface->range = (struct lkpi_page_range){ .imported = true, .npages = pages,
         .pages = surface->pages, .md = memory.handle, .uncached = true };
     for (unsigned long i = 0; i < pages; i++) {
-        surface->pages[i].lkpi_va = (char *)memory.pixels + i * PAGE_SIZE;
         surface->pages[i].lkpi_pa = memory.address + i * PAGE_SIZE;
         atomic_set(&surface->pages[i]._refcount, 1);
     }
@@ -182,7 +243,7 @@ void *gpud_gpu_surface_export(unsigned int port, unsigned int identity)
     }
     surface->buffer = buffer;
     spin_lock(&surface_lock);
-    list_add(&surface->entry, &surface_cache);
+    surface_insert(surface);
     spin_unlock(&surface_lock);
     mutex_unlock(&import_lock);
     return buffer;

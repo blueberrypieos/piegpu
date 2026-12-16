@@ -1416,6 +1416,7 @@ u64 lkpi_pm_runtime_due(struct device *dev, u64 now)
 int pm_runtime_put_autosuspend(struct device *dev)
 {
     if (!dev->power.use_autosuspend) return pm_runtime_put_sync(dev);
+    pm_runtime_mark_last_busy(dev);
     int count=__atomic_sub_fetch(&dev->power.usage_count,1,__ATOMIC_ACQ_REL);
     if (WARN_ON(count<0)) return -EINVAL;
     return 0;
@@ -1470,6 +1471,7 @@ pm_runtime_get_sync(struct device *dev)
         mutex_unlock(&lkpi_pm_lock);
         if (ops && ops->runtime_resume && !dev->power.no_callbacks) error=ops->runtime_resume(dev);
         mutex_lock(&lkpi_pm_lock);
+        if (!error) pm_runtime_mark_last_busy(dev);
         __atomic_store_n(&dev->power.runtime_status,error?RPM_SUSPENDED:RPM_ACTIVE,__ATOMIC_RELEASE);
     } else if (__atomic_load_n(&dev->power.runtime_status,__ATOMIC_ACQUIRE)==RPM_ACTIVE) error=1;
     mutex_unlock(&lkpi_pm_lock); return error;

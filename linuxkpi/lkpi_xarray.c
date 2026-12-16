@@ -13,52 +13,141 @@
 #define A_LOCK(xa) lkpi_sleeplock_lock(&(xa)->lkpi_lock)
 #define A_UNLOCK(xa) lkpi_sleeplock_unlock(&(xa)->lkpi_lock)
 
-static unsigned int
-xa_pos(const struct xarray *xa, unsigned long index)
+#define XA_BITS 6
+#define XA_SIZE (1U << XA_BITS)
+#define XA_MASK (XA_SIZE - 1)
+
+struct lkpi_xa_node {
+	unsigned long used, full, present;
+	void *slots[XA_SIZE];
+};
+
+static void *
+xa_get(const struct xarray *xa, unsigned long index)
 {
-	unsigned int lo = 0, hi = xa->count;
-	while (lo < hi) {
-		unsigned int mid = (lo + hi) / 2;
-		if (xa->slots[mid].index < index)
-			lo = mid + 1;
-		else
-			hi = mid;
+	struct lkpi_xa_node *node = xa->root;
+	unsigned int shift = xa->shift;
+	if ((index >> shift) > XA_MASK)
+		return NULL;
+	while (node && shift) {
+		node = node->slots[(index >> shift) & XA_MASK];
+		shift -= XA_BITS;
 	}
-	return lo;
-}
-
-static int
-xa_grow(struct xarray *xa, gfp_t gfp)
-{
-	if (xa->count < xa->cap)
-		return 0;
-	unsigned int cap = xa->cap ? xa->cap * 2 : 8;
-	struct lkpi_xa_slot *n = krealloc(xa->slots, cap * sizeof(*n), gfp & ~__GFP_ZERO);
-	if (n == NULL)
-		return -ENOMEM;
-	xa->slots = n;
-	xa->cap = cap;
-	return 0;
-}
-
-static int
-xa_put(struct xarray *xa, unsigned int pos, unsigned long index, void *entry, gfp_t gfp)
-{
-	int e = xa_grow(xa, gfp);
-	if (e)
-		return e;
-	memmove(&xa->slots[pos + 1], &xa->slots[pos], (xa->count - pos) * sizeof(xa->slots[0]));
-	xa->slots[pos].index = index;
-	xa->slots[pos].entry = entry;
-	xa->count++;
-	return 0;
+	return node ? node->slots[index & XA_MASK] : NULL;
 }
 
 static void
-xa_remove_at(struct xarray *xa, unsigned int pos)
+xa_link(struct lkpi_xa_node *node, unsigned int slot, void *entry, unsigned int shift)
 {
-	memmove(&xa->slots[pos], &xa->slots[pos + 1], (xa->count - pos - 1) * sizeof(xa->slots[0]));
-	xa->count--;
+	struct lkpi_xa_node *child = entry;
+	unsigned long bit = 1UL << slot;
+	node->slots[slot] = entry;
+	node->used = (node->used & ~bit) | (entry ? bit : 0);
+	bool present = entry && (shift ? child->present != 0 : !xa_is_zero(entry));
+	bool full = entry && (!shift || child->full == ~0UL);
+	node->present = (node->present & ~bit) | (present ? bit : 0);
+	node->full = (node->full & ~bit) | (full ? bit : 0);
+}
+
+static int
+xa_update(struct lkpi_xa_node **link, unsigned int shift, unsigned long index, void *entry, gfp_t gfp)
+{
+	struct lkpi_xa_node *node = *link;
+	if (!node) {
+		node = kzalloc(sizeof(*node), gfp);
+		if (!node)
+			return -ENOMEM;
+	}
+	unsigned int slot = (index >> shift) & XA_MASK;
+	if (shift) {
+		struct lkpi_xa_node *child = node->slots[slot];
+		int error = xa_update(&child, shift - XA_BITS, index, entry, gfp);
+		if (error) {
+			if (!*link)
+				kfree(node);
+			return error;
+		}
+		entry = child;
+	}
+	xa_link(node, slot, entry, shift);
+	if (!node->used) {
+		kfree(node);
+		node = NULL;
+	}
+	*link = node;
+	return 0;
+}
+
+static int
+xa_put(struct xarray *xa, unsigned long index, void *old, void *entry, gfp_t gfp)
+{
+	if (old == entry)
+		return 0;
+	struct lkpi_xa_node *root = xa->root;
+	unsigned int shift = xa->shift;
+	while ((index >> shift) > XA_MASK) {
+		shift += XA_BITS;
+		if (root) {
+			struct lkpi_xa_node *parent = kzalloc(sizeof(*parent), gfp);
+			if (!parent)
+				goto fail;
+			xa_link(parent, 0, root, shift);
+			root = parent;
+		}
+	}
+	if (xa_update(&root, shift, index, entry, gfp))
+		goto fail;
+	xa->root = root;
+	xa->shift = root ? shift : 0;
+	if (!old)
+		xa->count++;
+	else if (!entry)
+		xa->count--;
+	return 0;
+fail:
+	while (root != xa->root) {
+		struct lkpi_xa_node *parent = root;
+		root = root->slots[0];
+		kfree(parent);
+	}
+	return -ENOMEM;
+}
+
+static bool
+xa_search(struct lkpi_xa_node *node, unsigned int shift, unsigned long base,
+    unsigned long start, unsigned long max, bool vacant, unsigned long *index)
+{
+	if (!node) {
+		if (vacant)
+			*index = start;
+		return vacant;
+	}
+	unsigned int first = (start - base) >> shift;
+	unsigned long mask = (vacant ? ~node->full : node->present) & (~0UL << first);
+	while (mask) {
+		unsigned int slot = __builtin_ctzl(mask);
+		if (slot > ((max - base) >> shift))
+			break;
+		unsigned long key = base + ((unsigned long)slot << shift);
+		if (!shift) {
+			*index = key;
+			return true;
+		}
+		if (xa_search(node->slots[slot], shift - XA_BITS, key,
+		    slot == first ? start : key, max, vacant, index))
+			return true;
+		mask &= mask - 1;
+	}
+	return false;
+}
+
+static void
+xa_free_nodes(struct lkpi_xa_node *node, unsigned int shift)
+{
+	if (node && shift)
+		for (unsigned long bits = node->used; bits; bits &= bits - 1)
+			xa_free_nodes(node->slots[__builtin_ctzl(bits)], shift - XA_BITS);
+	kfree(node);
 }
 
 static inline void *
@@ -70,11 +159,8 @@ xa_out(void *entry)
 void *
 xa_load(struct xarray *xa, unsigned long index)
 {
-	void *entry = NULL;
 	A_LOCK(xa);
-	unsigned int pos = xa_pos(xa, index);
-	if (pos < xa->count && xa->slots[pos].index == index)
-		entry = xa->slots[pos].entry;
+	void *entry = xa_get(xa, index);
 	A_UNLOCK(xa);
 	return xa_out(entry);
 }
@@ -82,25 +168,9 @@ xa_load(struct xarray *xa, unsigned long index)
 static void *
 __xa_store_nolock(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 {
-	unsigned int pos = xa_pos(xa, index);
-	bool found = pos < xa->count && xa->slots[pos].index == index;
-	void *old = found ? xa->slots[pos].entry : NULL;
-	if (entry == NULL && (xa->xa_flags & XA_FLAGS_TRACK_FREE) == 0) {
-		if (found)
-			xa_remove_at(xa, pos);
-		return xa_out(old);
-	}
-	if (entry == NULL) {
-		if (found)
-			xa_remove_at(xa, pos);
-		return xa_out(old);
-	}
-	if (found) {
-		xa->slots[pos].entry = entry;
-		return xa_out(old);
-	}
-	int e = xa_put(xa, pos, index, entry, gfp);
-	return e ? XA_ERROR(e) : NULL;
+	void *old = xa_get(xa, index);
+	int e = xa_put(xa, index, old, entry, gfp);
+	return e ? XA_ERROR(e) : xa_out(old);
 }
 
 void *
@@ -121,23 +191,11 @@ xa_store(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 	return r;
 }
 
-static void *
-__xa_erase_nolock(struct xarray *xa, unsigned long index)
-{
-	unsigned int pos = xa_pos(xa, index);
-	if (pos < xa->count && xa->slots[pos].index == index) {
-		void *old = xa->slots[pos].entry;
-		xa_remove_at(xa, pos);
-		return xa_out(old);
-	}
-	return NULL;
-}
-
 void *
 __xa_erase(struct xarray *xa, unsigned long index)
 {
 	A_LOCK(xa);
-	void * r = __xa_erase_nolock(xa, index);
+	void *r = __xa_store_nolock(xa, index, NULL, 0);
 	A_UNLOCK(xa);
 	return r;
 }
@@ -154,22 +212,11 @@ xa_erase(struct xarray *xa, unsigned long index)
 static void *
 __xa_cmpxchg_nolock(struct xarray *xa, unsigned long index, void *old, void *entry, gfp_t gfp)
 {
-	unsigned int pos = xa_pos(xa, index);
-	bool found = pos < xa->count && xa->slots[pos].index == index;
-	void *cur = found ? xa->slots[pos].entry : NULL;
+	void *cur = xa_get(xa, index);
 	if (cur != old)
 		return xa_out(cur);
-	if (entry == NULL) {
-		if (found)
-			xa_remove_at(xa, pos);
-	} else if (found) {
-		xa->slots[pos].entry = entry;
-	} else {
-		int e = xa_put(xa, pos, index, entry, gfp);
-		if (e)
-			return XA_ERROR(e);
-	}
-	return xa_out(cur);
+	int e = xa_put(xa, index, cur, entry, gfp);
+	return e ? XA_ERROR(e) : xa_out(cur);
 }
 
 void *
@@ -193,10 +240,9 @@ xa_cmpxchg(struct xarray *xa, unsigned long index, void *old, void *entry, gfp_t
 static int
 __xa_insert_nolock(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 {
-	unsigned int pos = xa_pos(xa, index);
-	if (pos < xa->count && xa->slots[pos].index == index)
+	if (xa_get(xa, index))
 		return -EBUSY;
-	return xa_put(xa, pos, index, entry ? entry : XA_ZERO_ENTRY, gfp);
+	return xa_put(xa, index, NULL, entry ? entry : XA_ZERO_ENTRY, gfp);
 }
 
 int
@@ -218,36 +264,25 @@ xa_insert(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 }
 
 static int
-xa_find_free(struct xarray *xa, u32 min, u32 max, u32 *id, unsigned int *posp)
-{
-	if (xa->xa_flags & XA_FLAGS_ZERO_BUSY && min == 0)
-		min = 1;
-	unsigned long want = min;
-	unsigned int pos = xa_pos(xa, min);
-	while (pos < xa->count && xa->slots[pos].index == want) {
-		want++;
-		pos++;
-	}
-	if (want > max)
-		return -EBUSY;
-	*id = want;
-	*posp = pos;
-	return 0;
-}
-
-static int
 __xa_alloc_nolock(struct xarray *xa, u32 *id, void *entry, struct xa_limit limit, gfp_t gfp)
 {
-	unsigned int pos;
-	u32 got;
-	int e = xa_find_free(xa, limit.min, limit.max, &got, &pos);
-	if (e)
-		return e;
-	e = xa_put(xa, pos, got, entry ? entry : XA_ZERO_ENTRY, gfp);
-	if (e)
-		return e;
-	*id = got;
-	return 0;
+	unsigned long want = limit.min;
+	if ((xa->xa_flags & XA_FLAGS_ZERO_BUSY) && want == 0)
+		want = 1;
+	if (want > limit.max)
+		return -EBUSY;
+	if ((want >> xa->shift) <= XA_MASK &&
+	    !xa_search(xa->root, xa->shift, 0, want, limit.max, true, &want)) {
+		if (xa->shift + XA_BITS >= 32)
+			return -EBUSY;
+		want = 1UL << (xa->shift + XA_BITS);
+		if (want > limit.max)
+			return -EBUSY;
+	}
+	int e = xa_put(xa, want, NULL, entry ? entry : XA_ZERO_ENTRY, gfp);
+	if (!e)
+		*id = want;
+	return e;
 }
 
 int
@@ -303,13 +338,9 @@ xa_find(struct xarray *xa, unsigned long *indexp, unsigned long max, xa_mark_t f
 {
 	void *entry = NULL;
 	A_LOCK(xa);
-	for (unsigned int pos = xa_pos(xa, *indexp); pos < xa->count && xa->slots[pos].index <= max; pos++) {
-		if (xa_is_zero(xa->slots[pos].entry))
-			continue;
-		*indexp = xa->slots[pos].index;
-		entry = xa->slots[pos].entry;
-		break;
-	}
+	if (*indexp <= max && (*indexp >> xa->shift) <= XA_MASK &&
+	    xa_search(xa->root, xa->shift, 0, *indexp, max, false, indexp))
+		entry = xa_get(xa, *indexp);
 	A_UNLOCK(xa);
 	return entry;
 }
@@ -330,9 +361,9 @@ void
 xa_destroy(struct xarray *xa)
 {
 	A_LOCK(xa);
-	kfree(xa->slots);
-	xa->slots = NULL;
-	xa->count = xa->cap = 0;
+	xa_free_nodes(xa->root, xa->shift);
+	xa->root = NULL;
+	xa->count = xa->shift = 0;
 	A_UNLOCK(xa);
 }
 
@@ -397,10 +428,11 @@ idr_replace(struct idr *idr, void *ptr, unsigned long id)
 	struct xarray *xa = &idr->idr_rt;
 	void *old = ERR_PTR(-ENOENT);
 	A_LOCK(xa);
-	unsigned int pos = xa_pos(xa, id - idr->idr_base);
-	if (pos < xa->count && xa->slots[pos].index == id - idr->idr_base) {
-		old = xa_out(xa->slots[pos].entry);
-		xa->slots[pos].entry = ptr ? ptr : XA_ZERO_ENTRY;
+	unsigned long index = id - idr->idr_base;
+	void *entry = xa_get(xa, index);
+	if (entry) {
+		old = xa_out(entry);
+		xa_put(xa, index, entry, ptr ? ptr : XA_ZERO_ENTRY, 0);
 	}
 	A_UNLOCK(xa);
 	return old;

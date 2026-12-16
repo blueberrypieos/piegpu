@@ -6,28 +6,82 @@ Description: Quiesce Panfrost for a system suspend and run its resume path after
  masked and the GPU powered down before the kernel is answered. A power-down
  that does not finish refuses the suspend. After the resume the GPU is reset
  if it was touched, and the queues restart.
+ Refuse suspend during job recovery. Detach idle Mali address spaces
+ before suspend. Drain completed jobs before driver removal and restart
+ the timeout for pending jobs.
 Author: Maxwell <Maxwell>
 Forwarded: not-needed
-Last-Update: 2026-12-10
+Last-Update: 2026-12-16
 
 --- a/drivers/gpu/drm/panfrost/panfrost_job.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_job.c
-@@ -4,6 +4,7 @@
+@@ -5,12 +5,16 @@
  /* Modified 2026-12-06: Complete jobs when runtime power or reset fails (GPL-2.0 section 2(a)). */
- /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
  /* Modified 2026-12-06: Reject queued jobs after a session mapping failure (GPL-2.0 section 2(a)). */
 +/* Modified 2026-12-10: Stop and restart the job queues for a system suspend (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-15: Retry a timed out job once before hardware start (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-15: Serialize scheduler recovery with system suspend (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-16: Drain completed jobs and rearm pending job timeouts (GPL-2.0 section 2(a)). */
  #include <linux/delay.h>
  #include <linux/interrupt.h>
  #include <linux/io.h>
-@@ -1017,3 +1018,15 @@
+ #include <linux/iopoll.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/sched.h>
+ #include <linux/dma-resv.h>
+ #include <drm/gpu_scheduler.h>
+ #include <drm/panfrost_drm.h>
+@@ -40,6 +44,7 @@
+ };
+ 
+ struct panfrost_job_slot {
++	struct mutex queue_lock;
+ 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
+ 	spinlock_t job_lock;
+ 	int irq;
+@@ -664,7 +669,7 @@
+ }
+ 
+ static void
+-panfrost_reset(struct panfrost_device *pfdev,
++panfrost_reset_locked(struct panfrost_device *pfdev,
+ 	       struct drm_sched_job *bad)
+ {
+ 	u32 js_state, js_state_mask = 0xffffffff;
+@@ -784,6 +789,13 @@
+ 	dma_fence_end_signalling(cookie);
+ }
+ 
++static void panfrost_reset(struct panfrost_device *pfdev, struct drm_sched_job *bad)
++{
++	mutex_lock(&pfdev->js->queue_lock);
++	panfrost_reset_locked(pfdev, bad);
++	mutex_unlock(&pfdev->js->queue_lock);
++}
++
+ static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
+ 						     *sched_job)
+ {
+@@ -911,6 +923,7 @@
+ 		return -ENOMEM;
+ 
+ 	INIT_WORK(&pfdev->reset.work, panfrost_reset_work);
++	mutex_init(&js->queue_lock);
+ 	spin_lock_init(&js->job_lock);
+ 
+ 	js->irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "job");
+@@ -1047,3 +1060,49 @@
  
  	return true;
  }
 +
-+void pie_panfrost_job_queues(struct panfrost_device *pfdev, int run)
++int pie_panfrost_job_queues(struct panfrost_device *pfdev, int run)
 +{
 +	int i;
++
++	if (!run && !mutex_trylock(&pfdev->js->queue_lock))
++		return -EBUSY;
 +
 +	for (i = 0; i < NUM_JOB_SLOTS; i++) {
 +		if (run)
@@ -35,7 +89,79 @@ Last-Update: 2026-12-10
 +		else
 +			drm_sched_wqueue_stop(&pfdev->js->queue[i].sched);
 +	}
++	if (run)
++		mutex_unlock(&pfdev->js->queue_lock);
++	return 0;
 +}
++
++int pie_panfrost_job_drain(struct panfrost_device *pfdev)
++{
++	int i;
++
++	for (i = 0; i < NUM_JOB_SLOTS; i++) {
++		struct drm_gpu_scheduler *sched = &pfdev->js->queue[i].sched;
++		long timeout;
++		bool empty;
++
++		spin_lock(&sched->job_list_lock);
++		timeout = sched->timeout;
++		sched->timeout = MAX_SCHEDULE_TIMEOUT;
++		spin_unlock(&sched->job_list_lock);
++		cancel_delayed_work_sync(&sched->work_tdr);
++		queue_work(sched->submit_wq, &sched->work_free_job);
++		flush_workqueue(sched->submit_wq);
++		spin_lock(&sched->job_list_lock);
++		empty = list_empty(&sched->pending_list);
++		sched->timeout = timeout;
++		if (!empty && timeout != MAX_SCHEDULE_TIMEOUT)
++			mod_delayed_work(sched->timeout_wq, &sched->work_tdr, timeout);
++		spin_unlock(&sched->job_list_lock);
++		if (!empty)
++			return -EBUSY;
++	}
++	return 0;
++}
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -5,6 +5,7 @@
+ /* Modified 2026-12-06: Publish session mapping failures before reporting them (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Propagate page-table publication failures to the owning MMU (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-09: Record the sessions that map each GPU object (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-16: Detach idle address spaces for system suspend (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
+@@ -339,15 +340,14 @@
+ 	WARN_ON(atomic_read(&mmu->as_count) < 0);
+ }
+ 
+-void panfrost_mmu_reset(struct panfrost_device *pfdev)
++void pie_panfrost_mmu_detach(struct panfrost_device *pfdev)
+ {
+ 	struct panfrost_mmu *mmu, *mmu_tmp;
+ 
+-	clear_bit(PANFROST_COMP_BIT_MMU, pfdev->is_suspended);
+-
+ 	spin_lock(&pfdev->as_lock);
+ 
+ 	pfdev->as_alloc_mask = 0;
++	pfdev->as_in_use_mask = 0;
+ 	pfdev->as_faulty_mask = 0;
+ 
+ 	list_for_each_entry_safe(mmu, mmu_tmp, &pfdev->as_lru_list, list) {
+@@ -357,7 +357,12 @@
+ 	}
+ 
+ 	spin_unlock(&pfdev->as_lock);
++}
+ 
++void panfrost_mmu_reset(struct panfrost_device *pfdev)
++{
++	clear_bit(PANFROST_COMP_BIT_MMU, pfdev->is_suspended);
++	pie_panfrost_mmu_detach(pfdev);
+ 	mmu_write(pfdev, MMU_INT_CLEAR, ~0);
+ 	mmu_write(pfdev, MMU_INT_MASK, ~0);
+ }
 --- a/drivers/gpu/drm/panfrost/pie_panfrost.c
 +++ b/drivers/gpu/drm/panfrost/pie_panfrost.c
 @@ -6,12 +6,14 @@
@@ -53,7 +179,7 @@ Last-Update: 2026-12-10
  #include "panfrost_gem.h"
  #include "panfrost_device.h"
  #include "panfrost_gpu.h"
-@@ -137,3 +139,62 @@
+@@ -135,3 +137,66 @@
  { return drm_gem_prime_import_dev_with_import(device,buffer,device->dev,flags,pie_panfrost_gem_import_sg_table); }
  int pie_panfrost_import(struct drm_device *device,struct drm_file *file,struct dma_buf *buffer,u32 flags,u32 *handle)
  { return drm_gem_prime_dmabuf_to_handle_with_import(device,file,buffer,flags,pie_panfrost_prime_import,handle); }
@@ -73,7 +199,8 @@ Last-Update: 2026-12-10
 +    int error=pie_panfrost_error(device);
 +    if (error) return error;
 +    struct panfrost_device *native=device->dev_private;
-+    pie_panfrost_job_queues(native,0);
++    error=pie_panfrost_job_queues(native,0);
++    if (error) return error;
 +    pie_panfrost_system=PIE_PANFROST_STOPPED;
 +    error=gpud_gpu_suspend_drain(pie_panfrost_idle,native,deadline,pie_panfrost_now,pie_panfrost_pause);
 +    if (!error && atomic_read(&native->reset.pending)) error=-EBUSY;
@@ -95,7 +222,10 @@ Last-Update: 2026-12-10
 +        dev_info(native->dev,"system suspend refused: the GPU did not power down");
 +        return -EBUSY;
 +    }
-+    if (!error) error=lkpi_darwin_mali_suspend();
++    if (!error) {
++        pie_panfrost_mmu_detach(native);
++        error=lkpi_darwin_mali_suspend();
++    }
 +    if (error) {
 +        pie_panfrost_fail(device,error);
 +        return error;
