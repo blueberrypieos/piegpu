@@ -670,6 +670,22 @@ static int v3d_submit(struct gpu_session *s,struct gpud_gpu_call *call,unsigned 
     }
     return error;
 }
+static int end_timelines(void *timelines,int status)
+{
+    if (!timelines) return 0;
+    return lkpi_errno_from_bsd(status<0?gpud_timelines_fail(timelines,-lkpi_errno_to_bsd(status)):gpud_timelines_finish(timelines));
+}
+static int input_state(struct gpu_job *job)
+{
+    if (!job->dependency || dma_fence_is_signaled(job->dependency)) return 1;
+    int ready=gpud_timelines_ready(job->timelines);
+    if (ready<0) {
+        if (!dma_fence_is_signaled(job->fence)) dma_fence_set_error(job->fence,lkpi_errno_from_bsd(ready));
+        dma_fence_set_error(job->dependency,lkpi_errno_from_bsd(ready));
+    }
+    if (ready) dma_fence_signal(job->dependency);
+    return ready;
+}
 static int submit(struct gpu_session *s,struct gpud_gpu_call *call,const unsigned int *ports,struct gpud_gpu_result_data *reply)
 {
     struct gpu_job *job=NULL;
@@ -697,7 +713,9 @@ static int submit(struct gpu_session *s,struct gpud_gpu_call *call,const unsigne
     for (unsigned int i=0;i<call->out_fence_count;i++) outputs[i]=(struct gpud_timeline_point){ports[GPUD_GPU_MAX_FENCES+i],call->out_values[i]};
     error=lkpi_errno_from_bsd(gpud_timelines_create_gpu(call->session,inputs,call->in_fence_count,outputs,call->out_fence_count,&timelines));
     if (error) return error;
-    if (call->in_fence_count && !gpud_timelines_ready(timelines)) {
+    int ready=call->in_fence_count?gpud_timelines_ready(timelines):1;
+    if (ready<0) error=lkpi_errno_from_bsd(ready);
+    else if (!ready) {
         dependency=gpu_dependency_create();
         if (!dependency) error=-ENOMEM;
         else error=gpu_dependency_install(s,dependency,&input_handle);
@@ -733,7 +751,7 @@ failed:
         dma_fence_signal(dependency);
     }
     dma_fence_put(dependency);
-    int resolved=lkpi_errno_from_bsd(gpud_timelines_finish(timelines));
+    int resolved=end_timelines(timelines,error);
     return resolved?:error;
 }
 static int v3d_check_import(unsigned int flags,unsigned long long size)
@@ -758,11 +776,10 @@ static int jobs_settled(unsigned int *published)
     list_for_each_entry(s,&sessions,link) for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) {
         struct gpu_job *job=&s->jobs[i];
         if (!job->fence || job->reported) continue;
-        if (job->dependency && !dma_fence_is_signaled(job->dependency) && gpud_timelines_ready(job->timelines))
-            dma_fence_signal(job->dependency);
+        input_state(job);
         if (!dma_fence_is_signaled(job->fence)) settled=0;
         else if (job->timelines) {
-            job->resolved=lkpi_errno_from_bsd(gpud_timelines_finish(job->timelines)); job->timelines=NULL;
+            job->resolved=end_timelines(job->timelines,dma_fence_get_status(job->fence)); job->timelines=NULL;
             (*published)++;
         }
     }
@@ -990,8 +1007,8 @@ void gpud_gpu_check_inputs(void *handle)
     for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) {
         struct gpu_job *job=&s->jobs[i];
         if (!job->fence || job->reported || !job->dependency || dma_fence_is_signaled(job->dependency)) continue;
-        if (gpud_timelines_ready(job->timelines)) dma_fence_signal(job->dependency);
-        else if (job->input_deadline && lkpi_darwin_uptime_ns()>=job->input_deadline) {
+        if (input_state(job)) continue;
+        if (job->input_deadline && lkpi_darwin_uptime_ns()>=job->input_deadline) {
             pr_warn("GPU job=%llu input not reached in %llu ms; the job keeps waiting until its input is reached or its session closes\n",
                 (unsigned long long)job->id,GPUD_GPU_INPUT_REPORT_NS/1000000ULL);
             job->input_deadline=0;
@@ -1009,15 +1026,14 @@ int gpud_gpu_poll(void *handle,unsigned long long *id,unsigned long long *cookie
             s->fault=failed; job->reported=1;
             *id=job->id; *cookie=job->cookie; *result=failed;
             dma_fence_remove_callback(job->fence,&job->wake);
-            gpud_timelines_finish(job->timelines); job->timelines=NULL;
+            end_timelines(job->timelines,failed<0?failed:-EIO); job->timelines=NULL;
             return 1;
         }
-        if (job->dependency && !dma_fence_is_signaled(job->dependency) && gpud_timelines_ready(job->timelines))
-            dma_fence_signal(job->dependency);
+        input_state(job);
         int status=dma_fence_get_status(job->fence);
         if (!status) continue;
         *id=job->id; *cookie=job->cookie; *result=status<0?status:0;
-        int resolved=job->timelines?lkpi_errno_from_bsd(gpud_timelines_finish(job->timelines)):job->resolved;
+        int resolved=job->timelines?end_timelines(job->timelines,status):job->resolved;
         if (resolved) *result=resolved;
         dma_fence_remove_callback(job->fence,&job->wake);
         dma_fence_put(job->dependency);
@@ -1033,8 +1049,10 @@ void gpud_gpu_publish_outputs(void *handle)
     int failed=gpud_gpu_device_error();
     for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) {
         struct gpu_job *job=&s->jobs[i];
-        if (!job->fence || job->reported || !job->timelines || (!failed && !dma_fence_get_status(job->fence))) continue;
-        job->resolved=lkpi_errno_from_bsd(gpud_timelines_finish(job->timelines)); job->timelines=NULL;
+        if (!job->fence || job->reported || !job->timelines) continue;
+        int status=failed?(failed<0?failed:-EIO):dma_fence_get_status(job->fence);
+        if (!status) continue;
+        job->resolved=end_timelines(job->timelines,status); job->timelines=NULL;
     }
 }
 static void v3d_cancel(struct gpu_session *s)

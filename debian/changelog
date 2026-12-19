@@ -1,3 +1,13 @@
+piegpu (4) blueberry-pie-os; urgency=medium
+
+  * Fail the output points of a GPU job that faulted, failed to submit or
+    was cancelled. Signal them only when the job succeeded.
+  * Do not run a GPU job whose input point failed. Fail its dependency and
+    its output points.
+  * Set driver ABI minor 1, and require piedisplay 5.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 12:00:00 +0000
+
 piegpu (3) blueberry-pie-os; urgency=medium
 
   * Keep a deferred Mali stop when the next open fails, and return the

@@ -36,6 +36,7 @@ static const struct gpud_driver driver = {
     .console_check = gpud_console_check, .console_waiting = gpud_console_waiting,
     .console_short_count = gpud_console_short_count, .console_defer = gpud_console_defer,
     .console_pending = gpud_console_pending, .command_check = command_check, .group = PIEGPU_GROUP,
+    .minor = GPUD_DRIVER_ABI_MINOR,
 };
 
 const struct gpud_driver *gpud_driver_entry(unsigned int abi)

@@ -1,0 +1,172 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Cancel V3D workloads on input failure and pass stage errors to completion
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-19
+
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -12,6 +12,7 @@
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Track MMU collection without releasing the active clock (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-19: Track the submission and preceding stage fences (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -351,6 +352,8 @@
+ 	 * the BO reservations can be released.
+ 	 */
+ 	struct dma_fence *done_fence;
++	struct dma_fence *submission_fence;
++	struct dma_fence *previous_fence;
+ 
+ 	/* Pointer to a performance monitor object if the user requested it,
+ 	 * NULL otherwise.
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -7,6 +7,7 @@
+ /* Modified 2026-11-27: Disable queue timeouts without recovery callbacks (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-07: Complete queued jobs with the latched reset error (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-19: Skip cancelled workloads and pass stage errors through cache cleanup (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Broadcom V3D scheduling
+@@ -39,12 +40,18 @@
+ 
+ static bool v3d_job_cancelled(struct v3d_job *job)
+ {
+-	int error = gpud_gpu_device_error();
++	struct dma_fence *finished = &job->base.s_fence->finished;
++	int error = job->previous_fence ? job->previous_fence->error : 0;
++
++	if (!error && job->submission_fence)
++		error = job->submission_fence->error;
++	if (!error)
++		error = finished->error ?: gpud_gpu_device_error();
++	if (!error && job->file_priv && atomic_read(&job->file_priv->gpud_cancelled))
++		error = -ECANCELED;
+ 	if (error)
+-		dma_fence_set_error(&job->base.s_fence->finished, error);
+-	else if (job->file_priv && atomic_read(&job->file_priv->gpud_cancelled))
+-		dma_fence_set_error(&job->base.s_fence->finished, -ECANCELED);
+-	return job->base.s_fence->finished.error != 0;
++		dma_fence_set_error(finished, error);
++	return error != 0;
+ }
+ 
+ static struct v3d_job *
+@@ -263,8 +270,10 @@
+ 	v3d_invalidate_caches(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_BIN);
+-	if (IS_ERR(fence))
+-		return NULL;
++	if (IS_ERR(fence)) {
++		dma_fence_set_error(&sched_job->s_fence->finished, PTR_ERR(fence));
++		return NULL;
++	}
+ 
+ 	trace_v3d_submit_cl(dev, false, to_v3d_fence(fence)->seqno,
+ 			    job->start, job->end);
+@@ -316,8 +325,10 @@
+ 	v3d_invalidate_caches(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_RENDER);
+-	if (IS_ERR(fence))
+-		return NULL;
++	if (IS_ERR(fence)) {
++		dma_fence_set_error(&sched_job->s_fence->finished, PTR_ERR(fence));
++		return NULL;
++	}
+ 
+ 	trace_v3d_submit_cl(dev, true, to_v3d_fence(fence)->seqno,
+ 			    job->start, job->end);
+@@ -355,8 +366,10 @@
+ 	gpud_v3d_mmu_check_job(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_TFU);
+-	if (IS_ERR(fence))
+-		return NULL;
++	if (IS_ERR(fence)) {
++		dma_fence_set_error(&sched_job->s_fence->finished, PTR_ERR(fence));
++		return NULL;
++	}
+ 
+ 	trace_v3d_submit_tfu(dev, to_v3d_fence(fence)->seqno);
+ 
+@@ -410,8 +423,10 @@
+ 	v3d_invalidate_caches(v3d);
+ 
+ 	fence = v3d_fence_create(v3d, V3D_CSD);
+-	if (IS_ERR(fence))
+-		return NULL;
++	if (IS_ERR(fence)) {
++		dma_fence_set_error(&sched_job->s_fence->finished, PTR_ERR(fence));
++		return NULL;
++	}
+ 
+ 	trace_v3d_submit_csd(dev, to_v3d_fence(fence)->seqno);
+ 
+@@ -766,11 +781,10 @@
+ 	struct v3d_job *job = to_v3d_job(sched_job);
+ 	struct v3d_dev *v3d = job->v3d;
+ 
+-	int error = gpud_gpu_device_error();
+-	if (error)
+-		dma_fence_set_error(&job->base.s_fence->finished, error);
+-	if (unlikely(job->base.s_fence->finished.error))
+-		return NULL;
++	if (unlikely(job->base.s_fence->finished.error || gpud_gpu_device_error())) {
++		v3d_job_cancelled(job);
++		return NULL;
++	}
+ 
+ 	v3d_job_start_stats(job, V3D_CACHE_CLEAN);
+ 
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -5,6 +5,7 @@
+  */
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-19: Hold the submission and preceding stage fences until job retirement (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/overflow.h>
+ 
+@@ -102,6 +103,8 @@
+ 
+ 	dma_fence_put(job->irq_fence);
+ 	dma_fence_put(job->done_fence);
++	dma_fence_put(job->submission_fence);
++	dma_fence_put(job->previous_fence);
+ 
+ 	if (job->perfmon)
+ 		v3d_perfmon_put(job->perfmon);
+@@ -285,11 +288,18 @@
+ 						   dma_fence_get(jobs[i - 1]->done_fence));
+ 
+ 	for (i = 0; i < count; i++) {
+-
+-		if (ret)
+-			dma_fence_set_error(&jobs[i]->base.s_fence->finished, ret);
+-
+-		drm_sched_entity_push_job(&jobs[i]->base);
++		struct v3d_job *job = jobs[i];
++
++		if (ret) {
++			dma_fence_set_error(job->done_fence, ret);
++		} else {
++			if (i)
++				job->previous_fence = dma_fence_get(jobs[i - 1]->done_fence);
++			if (i + 1 < count)
++				job->submission_fence = dma_fence_get(jobs[count - 1]->done_fence);
++		}
++
++		drm_sched_entity_push_job(&job->base);
+ 	}
+ 
+ 	return ret;

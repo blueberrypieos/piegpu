@@ -43,6 +43,7 @@ static const struct gpud_driver driver = {
     .graphics_start = graphics_start, .graphics_stop = graphics_stop,
     .graphics_ready = gpud_graphics_ready, .thread_exit = lkpi_darwin_thread_done, .error = lkpi_errno_to_bsd,
     .command = command, .gpu = &gpu, .command_check = command_check, .group = PIEGPU_GROUP,
+    .minor = GPUD_DRIVER_ABI_MINOR,
 };
 
 const struct gpud_driver *gpud_driver_entry(unsigned int abi)

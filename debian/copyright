@@ -357,6 +357,7 @@ Files-Included:
  patches/linux/0072-client-full-size-modes.patch
  patches/linux/0073-panfrost-system-suspend.patch
  patches/linux/0074-panfrost-unpowered-stop.patch
+ patches/linux/0075-v3d-submission-errors.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -1093,6 +1094,10 @@ License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0036-v3d-cpu-surface-access.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0075-v3d-submission-errors.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2018 Broadcom / 2023 Raspberry Pi / 2014-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0053-v3d-retain-clocks-during-collection.patch
