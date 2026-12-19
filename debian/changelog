@@ -1,3 +1,26 @@
+piegpu (3) blueberry-pie-os; urgency=medium
+
+  * Keep a deferred Mali stop when the next open fails, and return the
+    error of the open.
+  * Retry a deferred Mali stop when Mali goes idle, and release buffers
+    while the stop waits.
+  * Wait up to 1 s for running Mali jobs and job recovery when pie-gpud
+    shuts down, and retry the job drain within that time.
+  * Remove the runtime-suspended Mali driver while Mali stays off. Leave a
+    power-on that a pie-gpud shutdown cancels unlatched.
+  * Mask the Mali interrupts and join job recovery before the driver is
+    removed. Report Busy from the job drain while a reset or a timeout
+    handler runs, and keep Mali powered while a reset is pending or runs.
+    Hold Mali power and the job queue lock through timeout recovery.
+  * Check for GPU failure before each Mali job interrupt scan.
+  * Hold Mali power for page-table flushes and context teardown only while
+    Mali is active.
+  * Keep the V3D interrupts running when the vc4 display driver stops while
+    a GPU client stays open.
+  * Limit GPU error reports per session, and count the reports left out.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 00:00:00 +0000
+
 piegpu (2) blueberry-pie-os; urgency=medium
 
   * Allow up to 16384 buffers per GPU session for Vulkan applications.

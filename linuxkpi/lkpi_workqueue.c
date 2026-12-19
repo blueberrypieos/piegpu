@@ -659,6 +659,21 @@ work_wait(struct work_struct *work)
 	spin_unlock(&wq->lock);
 }
 
+unsigned int
+work_busy(struct work_struct *work)
+{
+	struct workqueue_struct *wq = READ_ONCE(work->wq);
+	unsigned int busy = work_pending(work) ? WORK_BUSY_PENDING : 0;
+
+	if (wq != NULL) {
+		spin_lock(&wq->lock);
+		if (wq_running(wq, work))
+			busy |= WORK_BUSY_RUNNING;
+		spin_unlock(&wq->lock);
+	}
+	return busy;
+}
+
 static bool
 work_cancel(struct work_struct *work, struct timer_list *timer, bool sync, bool disable)
 {

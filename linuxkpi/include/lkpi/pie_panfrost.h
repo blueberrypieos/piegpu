@@ -28,4 +28,10 @@ int pie_panfrost_system_resume(struct drm_device *,unsigned int);
 int pie_panfrost_job_queues(struct panfrost_device *,int);
 void pie_panfrost_mmu_detach(struct panfrost_device *);
 int pie_panfrost_job_drain(struct panfrost_device *);
+void pie_panfrost_recovery_stop(struct panfrost_device *);
+int pie_panfrost_recovery_hold(struct panfrost_device *);
+void pie_panfrost_recovery_release(struct panfrost_device *);
+int pie_panfrost_recovery_busy(struct panfrost_device *);
+int pie_panfrost_jobs_idle(struct drm_device *);
+void pie_panfrost_unpowered(struct drm_device *);
 #endif

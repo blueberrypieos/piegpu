@@ -4,11 +4,17 @@
 #define _LKPI_LINUX_RATELIMIT_TYPES_H
 #define DEFAULT_RATELIMIT_INTERVAL	(5 * 100)
 #define DEFAULT_RATELIMIT_BURST		10
-static inline int lkpi_log_due(unsigned long long *next, unsigned long long now)
+struct lkpi_log_limit { unsigned long long next, dropped; };
+static inline int lkpi_log_due(struct lkpi_log_limit *limit, unsigned long long now, unsigned long long *dropped)
 {
-	unsigned long long due = __atomic_load_n(next, __ATOMIC_RELAXED);
-	return now >= due && __atomic_compare_exchange_n(next, &due, now + 5000000000ULL,
-	    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	unsigned long long due = __atomic_load_n(&limit->next, __ATOMIC_RELAXED);
+	if (now < due || !__atomic_compare_exchange_n(&limit->next, &due, now + 5000000000ULL,
+	    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		__atomic_add_fetch(&limit->dropped, 1, __ATOMIC_RELAXED);
+		return 0;
+	}
+	*dropped = __atomic_exchange_n(&limit->dropped, 0, __ATOMIC_RELAXED);
+	return 1;
 }
 struct ratelimit_state {
 	int interval, burst, printed, missed;

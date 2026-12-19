@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 import re
 import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parent.parent
 tracked = subprocess.run(['git', 'ls-files'], cwd=root, text=True, capture_output=True, check=True).stdout.split('\n')
@@ -88,6 +89,48 @@ def patch_license(text):
         return 'BSD-2-Clause AND ' + ' AND '.join(permissive)
     return 'BSD-2-Clause'
 
+def patch_targets(text):
+    return [path for path in re.findall(r'^\+\+\+ b/(\S+)', text, re.M) if (root / 'third_party/linux' / path).is_file()]
+
+def licence_block(text):
+    lines = []
+    comment = False
+    for line in text.split('\n'):
+        stripped = line.strip()
+        if comment or not stripped or stripped.startswith(('//', '/*', '*')):
+            lines.append(line)
+            if stripped.startswith('/*'):
+                comment = '*/' not in stripped[2:]
+            elif comment and '*/' in stripped:
+                comment = False
+            continue
+        break
+    return '\n'.join(lines) + '\n'
+
+def base_holders():
+    targets = sorted({target for path in files if path.startswith('patches/linux/')
+                      for target in patch_targets((root / path).read_text())})
+    if not targets:
+        return {}
+    with tempfile.TemporaryDirectory() as scratch:
+        for target in targets:
+            head = Path(scratch) / target
+            head.parent.mkdir(parents=True, exist_ok=True)
+            head.write_text(licence_block((root / 'third_party/linux' / target).read_text()))
+        try:
+            heads = subprocess.run(['licensecheck', '--copyright', '--machine', '--shortname-scheme=spdx', '--lines=0',
+                                    '--check=.*', '--ignore=^$'] + targets, cwd=scratch, text=True, capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit('licensecheck failed: %s' % error)
+    found = {}
+    for line in heads.stdout.splitlines():
+        row = line.split('\t', 2)
+        if len(row) == 3 and row[2] != '*No copyright*':
+            found[row[0]] = [part.replace(' */', '').strip() for part in row[2].split(' / ')]
+    return found
+
+holders = base_holders()
+
 def mit_notice(text):
     start = text.find('Permission is hereby granted')
     if start < 0:
@@ -108,6 +151,11 @@ for path in files:
         copyright = old.get('Copyright', 'No copyright notice.')
     elif path.startswith('patches/linux/'):
         licence = patch_license(text)
+        parts = [part for part in copyright.split(' / ') if part != '*No copyright*']
+        if '2026 The Blueberry Pie OS Authors' not in parts:
+            parts.insert(0, '2026 The Blueberry Pie OS Authors')
+        parts += [holder for target in patch_targets(text) for holder in holders.get(target, [])]
+        copyright = ' / '.join(parts)
     else:
         licence = declared(text) or 'BSD-2-Clause'
         head = '\n'.join(text.split('\n')[:40])

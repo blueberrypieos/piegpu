@@ -1,25 +1,22 @@
 SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
 Copyright (c) 2026 The Blueberry Pie OS Authors
 
-Description: Read managed GPU clocks and fixed supplies without platform register access
+Description: Read managed GPU clock and fixed supply metadata
 Author: Maxwell <Maxwell>
 Forwarded: not-needed
-Last-Update: 2026-12-08
+Last-Update: 2026-12-18
 
 --- a/drivers/gpu/drm/panfrost/panfrost_device.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.c
-@@ -3,9 +3,10 @@
+@@ -3,6 +3,7 @@
  /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
  /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
  /* Modified 2026-12-06: Preserve runtime power management and propagate reset errors (GPL-2.0 section 2(a)). */
 +/* Modified 2026-12-08: Read managed clock and fixed supply metadata before GPU access (GPL-2.0 section 2(a)). */
  /* Modified 2026-12-15: Restore Mali registers after a single power operation (GPL-2.0 section 2(a)). */
  /* Modified 2026-12-16: Limit reports of slow and failed resumes (GPL-2.0 section 2(a)). */
- 
- #include <linux/clk.h>
- #include <linux/reset.h>
- #include <linux/platform_device.h>
-@@ -215,6 +216,21 @@
+ /* Modified 2026-12-18: Count the resume reports left out by the limit (GPL-2.0 section 2(a)). */
+@@ -216,6 +217,21 @@
  	INIT_LIST_HEAD(&pfdev->as_lru_list);
  	spin_lock_init(&pfdev->as_lock);
  	spin_lock_init(&pfdev->cycle_counter.lock);

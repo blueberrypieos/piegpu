@@ -66,6 +66,7 @@ int gpud_vc4_hvs_irq_stats(void *device, struct gpud_hvs_irqs *stats);
 #define GPUD_GPU_RECLAIM_NS 1000000000ULL
 #define GPUD_GPU_RECLAIM_ATTEMPTS 3U
 #define GPUD_PANFROST_IDLE_MS 1000
+#define GPUD_PANFROST_STOP_DRAIN_MS 1000
 static inline unsigned long long gpud_v3d_maintenance_due(int scan,int powered,int stay_powered,int idle_armed,
     unsigned long long idle_since,unsigned long long now)
 {

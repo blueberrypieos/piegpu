@@ -104,6 +104,9 @@ bool flush_rcu_work(struct rcu_work *rwork);
 #define flush_scheduled_work() flush_workqueue(system_wq)
 bool current_is_workqueue_rescuer(void);
 struct work_struct *current_work(void);
+#define WORK_BUSY_PENDING 1U
+#define WORK_BUSY_RUNNING 2U
+unsigned int work_busy(struct work_struct *work);
 #define WQ_UNBOUND_MAX_ACTIVE 512
 static inline int workqueue_set_max_active_stub(void) { return 0; }
 #endif

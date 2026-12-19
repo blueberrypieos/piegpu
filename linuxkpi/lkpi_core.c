@@ -33,18 +33,33 @@ extern struct xarray drm_minors_xa;
 static DEFINE_MUTEX(minors_lock);
 void gpud_minors_lock(void) { mutex_lock(&minors_lock); }
 void gpud_minors_unlock(void) { mutex_unlock(&minors_lock); }
+static struct drm_minor *find_minor(const void *device, const char *driver, unsigned int type)
+{
+    struct drm_minor *minor;
+    unsigned long index;
+    xa_for_each(&drm_minors_xa, index, minor)
+        if (minor->type == type && (device ? minor->dev == device : !strcmp(minor->dev->driver->name, driver)))
+            return minor;
+    return NULL;
+}
 void *gpud_find_minor(const void *device, const char *driver, unsigned int type)
 {
-    struct drm_minor *minor, *found = NULL;
-    unsigned long index;
     mutex_lock(&minors_lock);
-    xa_for_each(&drm_minors_xa, index, minor)
-        if (minor->type == type && (device ? minor->dev == device : !strcmp(minor->dev->driver->name, driver))) {
-            found = minor;
-            break;
-        }
+    struct drm_minor *found = find_minor(device, driver, type);
     mutex_unlock(&minors_lock);
     return found;
+}
+void *lkpi_gpu_bind(int (*register_driver)(void), const char *driver, int *registered, int *error)
+{
+    struct drm_minor *minor = NULL;
+    mutex_lock(&minors_lock);
+    *error = register_driver();
+    *registered = !*error;
+    if (*registered) *error = lkpi_of_platform_populate();
+    if (!*error) minor = find_minor(NULL, driver, DRM_MINOR_RENDER);
+    if (minor) lkpi_irq_gpu_owned(minor->dev->dev);
+    mutex_unlock(&minors_lock);
+    return minor;
 }
 static bool runtime_started;
 

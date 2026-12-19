@@ -356,6 +356,7 @@ Files-Included:
  patches/linux/0071-vc4-gen6-async-address.patch
  patches/linux/0072-client-full-size-modes.patch
  patches/linux/0073-panfrost-system-suspend.patch
+ patches/linux/0074-panfrost-unpowered-stop.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -962,65 +963,85 @@ Copyright: 2026 The Blueberry Pie OS Authors
 License: BSD-2-Clause
 
 Files: patches/linux/0001-simpledrm-dma-helpers.patch
- patches/linux/0009-vc4-hdmi-scrambling-work.patch
- patches/linux/0013-vc4-hvs-underrun-count.patch
- patches/linux/0016-vc4-hdmi-edid-retry.patch
- patches/linux/0020-vc4-unbind-cleanup.patch
- patches/linux/0021-vc4-probe-output.patch
- patches/linux/0025-vc4-incoming-lists.patch
- patches/linux/0026-vc4-finish-takeover.patch
- patches/linux/0027-vc4-hvs-handle-cleanup.patch
- patches/linux/0029-vc4-firmware-display-notify.patch
- patches/linux/0032-vc4-hvs-interrupt-causes.patch
- patches/linux/0033-vc4-hvs-eof-gating.patch
- patches/linux/0034-vc4-dlist-allocation-failure.patch
- patches/linux/0035-vc4-hvs-channel-ack.patch
- patches/linux/0038-vc4-optional-clocks.patch
- patches/linux/0039-vc4-incoming-list-bounds.patch
- patches/linux/0042-vc4-deferred-hotplug.patch
- patches/linux/0044-vc4-hpd-storms.patch
- patches/linux/0050-v3d-defer-global-perfmon-while-suspended.patch
- patches/linux/0055-cached-private-page-tables.patch
  patches/linux/0059-panfrost-process-glue.patch
- patches/linux/0067-vc4-gen6-incoming-records.patch
- patches/linux/0069-panfrost-address-space-reach.patch
- patches/linux/0070-vc4-hdmi-wifi-coexistence.patch
- patches/linux/0073-panfrost-system-suspend.patch
 Copyright: 2026 The Blueberry Pie OS Authors
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0018-vc4-console-handoff.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2014-2015 Broadcom / 2015 Broadcom
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0002-vc4-hdmi-no-audio-no-cec.patch
- patches/linux/0018-vc4-console-handoff.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat
+Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2015 Broadcom / 2014 The Linux Foundation.
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0055-cached-private-page-tables.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014 ARM Limited
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0010-vc4-unbind-shutdown-first.patch
+ patches/linux/0029-vc4-firmware-display-notify.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2014-2015 Broadcom / 2013 Red Hat
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0020-vc4-unbind-cleanup.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2015 Broadcom / 2013 Red Hat / 2015 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0003-vc4-kms-only.patch
  patches/linux/0011-vc4-hvs-stop-fifo-check.patch
- patches/linux/0012-vc4-txp-writeback.patch
+ patches/linux/0013-vc4-hvs-underrun-count.patch
  patches/linux/0014-vc4-fewer-clock-requests.patch
  patches/linux/0015-vc4-commits-per-channel.patch
- patches/linux/0028-vc4-inherited-pipeline.patch
+ patches/linux/0025-vc4-incoming-lists.patch
+ patches/linux/0026-vc4-finish-takeover.patch
+ patches/linux/0027-vc4-hvs-handle-cleanup.patch
  patches/linux/0030-vc4-abandoned-flip-cleanup.patch
+ patches/linux/0032-vc4-hvs-interrupt-causes.patch
+ patches/linux/0033-vc4-hvs-eof-gating.patch
+ patches/linux/0034-vc4-dlist-allocation-failure.patch
+ patches/linux/0035-vc4-hvs-channel-ack.patch
+ patches/linux/0039-vc4-incoming-list-bounds.patch
+ patches/linux/0067-vc4-gen6-incoming-records.patch
  patches/linux/0071-vc4-gen6-async-address.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0009-vc4-hdmi-scrambling-work.patch
+ patches/linux/0016-vc4-hdmi-edid-retry.patch
+ patches/linux/0021-vc4-probe-output.patch
+ patches/linux/0038-vc4-optional-clocks.patch
+ patches/linux/0042-vc4-deferred-hotplug.patch
+ patches/linux/0044-vc4-hpd-storms.patch
+ patches/linux/0070-vc4-hdmi-wifi-coexistence.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom / 2014 The Linux Foundation. / 2013 Red Hat
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0028-vc4-inherited-pipeline.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom / 2014-2015 Broadcom / 2013 Red Hat
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0012-vc4-txp-writeback.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom / 2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0065-panfrost-checked-table-publication.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2019 Collabora ltd.
+Copyright: 2026 The Blueberry Pie OS Authors / 2019 Collabora ltd. / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org>
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0056-panfrost-imports-and-heaps.patch
  patches/linux/0061-panfrost-session-page-tables.patch
  patches/linux/0064-panfrost-session-error-publication.patch
- patches/linux/0068-panfrost-managed-platform-resources.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org>
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0068-panfrost-managed-platform-resources.patch
+ patches/linux/0069-panfrost-address-space-reach.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> / 2018 Marty E. Plummer <hanetzer@startmail.com>
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0060-panfrost-scheduler-lifecycle.patch
+ patches/linux/0073-panfrost-system-suspend.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> / 2019 Collabora ltd.
 License: BSD-2-Clause AND GPL-2.0-only
 
@@ -1028,41 +1049,67 @@ Files: patches/linux/0058-panfrost-process-device.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> / 2019 Collabora ltd. / 2018 Marty E. Plummer <hanetzer@startmail.com>
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0074-panfrost-unpowered-stop.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> / 2019 Collabora ltd. / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> / 2018 Marty E. Plummer <hanetzer@startmail.com>
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0057-panfrost-kernel-power.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> / 2019 Collabora ltd. / 2018 Marty E. Plummer <hanetzer@startmail.com>
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0050-v3d-defer-global-perfmon-while-suspended.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2021 Raspberry Pi
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0008-v3d-submit-hardening.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2023 Raspberry Pi / 2021 Raspberry Pi / 2018 Broadcom / 2014-2018 Broadcom
+Copyright: 2026 The Blueberry Pie OS Authors / 2023 Raspberry Pi / 2021 Raspberry Pi / 2018 Broadcom / 2014-2018 Broadcom / 2015-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0045-v3d-retire-memory-before-release.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2026 Raspberry Pi / 2021 Raspberry Pi
+Copyright: 2026 The Blueberry Pie OS Authors / 2026 Raspberry Pi / 2021 Raspberry Pi / 2014-2018 Broadcom / 2015-2018 Broadcom / 2017-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
-Files: patches/linux/0041-v3d-verified-cache-drain.patch
- patches/linux/0047-v3d-join-timeout-recovery-before-retirement.patch
- patches/linux/0048-v3d-return-teardown-errors-without-clearing-roots.patch
- patches/linux/0049-v3d-clear-mmu-roots-before-retirement.patch
- patches/linux/0052-v3d-disable-timeouts-without-handlers.patch
- patches/linux/0053-v3d-retain-clocks-during-collection.patch
- patches/linux/0054-v3d-session-cancellation.patch
- patches/linux/0063-v3d-target-dma-reach.patch
- patches/linux/0066-v3d-failed-reset-containment.patch
-Copyright: 2026 The Blueberry Pie OS Authors
+Files: patches/linux/0037-v3d-unbind-clock.patch
+ patches/linux/0041-v3d-verified-cache-drain.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
-Files: patches/linux/0037-v3d-unbind-clock.patch
- patches/linux/0051-v3d-publish-armed-jobs-before-completion.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom
+Files: patches/linux/0047-v3d-join-timeout-recovery-before-retirement.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom / 2015-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0048-v3d-return-teardown-errors-without-clearing-roots.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom / 2015-2018 Broadcom / 2017-2018 Broadcom / 2026 Raspberry Pi
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0054-v3d-session-cancellation.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom / 2015-2018 Broadcom / 2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0051-v3d-publish-armed-jobs-before-completion.patch
+ patches/linux/0066-v3d-failed-reset-containment.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom / 2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0036-v3d-cpu-surface-access.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
-Files: patches/linux/0043-v3d-dma-reach.patch
+Files: patches/linux/0053-v3d-retain-clocks-during-collection.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2026 Raspberry Pi
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0049-v3d-clear-mmu-roots-before-retirement.patch
+ patches/linux/0063-v3d-target-dma-reach.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2017-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0043-v3d-dma-reach.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2017-2018 Broadcom / 2014-2018 Broadcom / 2015-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0052-v3d-disable-timeouts-without-handlers.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0006-v3d-imported-bos.patch
@@ -1070,7 +1117,7 @@ Copyright: 2026 The Blueberry Pie OS Authors / 2018 Broadcom / 2015-2018 Broadco
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0040-v3d-verified-mmu.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2018 Broadcom / 2017-2018 Broadcom / 2014-2018 Broadcom
+Copyright: 2026 The Blueberry Pie OS Authors / 2018 Broadcom / 2017-2018 Broadcom / 2014-2018 Broadcom / 2015-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0031-dvp-clock-provider-cleanup.patch
@@ -1082,7 +1129,7 @@ Copyright: 2026 The Blueberry Pie OS Authors / 2023 Raspberry Pi / 2015-2018 Bro
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0046-v3d-check-sms-reset-and-trace-resume.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2026 Raspberry Pi
+Copyright: 2026 The Blueberry Pie OS Authors / 2026 Raspberry Pi / 2014-2018 Broadcom / 2017-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0004-v3d-piedrm.patch
@@ -1090,23 +1137,35 @@ Copyright: 2026 The Blueberry Pie OS Authors / 2026 Raspberry Pi / 2017-2018 Bro
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0024-probe-rejected-preferred-mode.patch
-Copyright: 2026 The Blueberry Pie OS Authors
+Copyright: 2026 The Blueberry Pie OS Authors / 2007 Dave Airlie <airlied@linux.ie> / 2006-2008 Intel Corporation
 License: BSD-2-Clause AND HPND-sell-variant
 
-Files: patches/linux/0005-drm-pie.patch
- patches/linux/0017-process-ioctls.patch
- patches/linux/0062-prime-import-flags.patch
- patches/linux/0072-client-full-size-modes.patch
-Copyright: 2026 The Blueberry Pie OS Authors
+Files: patches/linux/0017-process-ioctls.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2000 VA Linux Systems, Inc., Sunnyvale, California. / 1999 Precision Insight, Inc., Cedar Park, Texas.
 License: BSD-2-Clause AND MIT
 
 Files: patches/linux/0019-console-canvas.patch
- patches/linux/0022-client-mode-order.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2007 Dave Airlie <airlied@linux.ie>
+Copyright: 2026 The Blueberry Pie OS Authors / 2007 Dave Airlie <airlied@linux.ie> / 2018 Noralf Trønnes / 2006-2009 Red Hat Inc. / 2006-2008 Intel Corporation
+License: BSD-2-Clause AND MIT
+
+Files: patches/linux/0022-client-mode-order.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2007 Dave Airlie <airlied@linux.ie> / 2018 Noralf Trønnes / 2006-2009 Red Hat Inc. / 2006-2008 Intel Corporation / 2014 Intel Corporation / 2007-2008 Intel Corporation / 2007-2008 Dave Airlie / 2006 Keith Packard
+License: BSD-2-Clause AND MIT
+
+Files: patches/linux/0062-prime-import-flags.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2012 Red Hat
+License: BSD-2-Clause AND MIT
+
+Files: patches/linux/0005-drm-pie.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2012 Red Hat / 2009-2010 Code Aurora Forum. / 2000 VA Linux Systems, Inc., Sunnyvale, California. / 1999 Precision Insight, Inc., Cedar Park, Texas.
+License: BSD-2-Clause AND MIT
+
+Files: patches/linux/0072-client-full-size-modes.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2018 Noralf Trønnes / 2007 Dave Airlie <airlied@linux.ie> / 2006-2009 Red Hat Inc. / 2006-2008 Intel Corporation
 License: BSD-2-Clause AND MIT
 
 Files: patches/linux/0023-drm-modes-probe-order.patch
-Copyright: 2026 The Blueberry Pie OS Authors
+Copyright: 2026 The Blueberry Pie OS Authors / 2007-2008 Intel Corporation / 2007 Dave Airlie / 2005-2006 Luc Verhaegen / 2001 Andy Ritger aritger@nvidia.com / 1997-2003 The XFree86 Project, Inc.
 License: BSD-2-Clause AND X11
 
 Files: third_party/linux/include/linux/sync_file.h

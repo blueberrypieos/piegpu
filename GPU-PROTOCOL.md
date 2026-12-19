@@ -135,7 +135,18 @@ resume.
 If the last session closes during suspend, the driver stops on resume.
 If a wake or job drain returns Busy at last close, the service keeps the
 driver loaded. Pending jobs keep their timeouts. Maintenance retries the
-stop after the idle delay. A new session can reuse the driver in the meantime.
+stop after the idle delay, or earlier when Mali would power down, and retires
+buffers while the stop waits. A new session can reuse the driver in the
+meantime. A stop that finds Mali powered off removes the
+driver while Mali stays off. Removal refuses new resets, masks and
+synchronizes the Mali interrupts, joins the timeout and reset work and masks
+the interrupts again before it destroys the job schedulers. The job drain
+reports Busy while a reset runs, and Mali stays powered while a reset is
+pending or runs. An open that fails keeps the retry and returns its own error.
+A failed cleanup is logged and latched. At shutdown the stop waits up to 1 s
+for running jobs and job recovery. If they still run, the shutdown reports
+Busy and leaves the jobs, their buffers and their fences as they are. A Mali
+power-on that a shutdown cancels is not a device failure.
 Before Panfrost first starts, the suspend is answered at once and the resume
 does nothing.
 A Mali clock lookup that PIEGfx answers Busy is retried for up to 3 s, as power

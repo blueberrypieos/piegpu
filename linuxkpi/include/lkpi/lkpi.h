@@ -23,6 +23,9 @@ struct lkpi_page_range {
 void lkpi_page_range_add(struct lkpi_page_range *r);
 void lkpi_page_range_del(struct lkpi_page_range *r);
 
+struct device;
+void lkpi_irq_gpu_owned(struct device *dev);
+void *lkpi_gpu_bind(int (*register_driver)(void), const char *driver, int *registered, int *error);
 int lkpi_errno_to_bsd(int linux_errno);
 int lkpi_errno_from_bsd(int bsd_errno);
 

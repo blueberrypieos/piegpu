@@ -27,6 +27,7 @@
 
 #include <linux/device.h>
 #include <linux/interrupt.h>
+#include <linux/platform_device.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <lkpi/darwin.h>
@@ -42,6 +43,7 @@ struct lkpi_irq_desc {
 	void *dev_id;
 	const char *name;
 	int disable_depth;
+	bool gpu;
 };
 
 static struct lkpi_irq_desc lkpi_irqs[LKPI_NR_IRQS];
@@ -259,13 +261,26 @@ devm_free_irq(struct device *dev, unsigned int irq, void *dev_id)
 }
 
 void
+lkpi_irq_gpu_owned(struct device *dev)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	mutex_lock(&lkpi_irq_lock);
+	for (u32 i = 0; i < pdev->num_resources; i++) {
+		const struct resource *r = &pdev->resource[i];
+		if (resource_type(r) == IORESOURCE_IRQ && r->start >= 1 && r->start <= LKPI_NR_IRQS)
+			lkpi_irqs[r->start - 1].gpu = true;
+	}
+	mutex_unlock(&lkpi_irq_lock);
+}
+
+void
 piegpu_interrupt_quiesce(void)
 {
 	void *handles[LKPI_NR_IRQS];
 	unsigned int count = 0;
 	mutex_lock(&lkpi_irq_lock);
 	for (unsigned int i = 0; i < LKPI_NR_IRQS; i++)
-		if (lkpi_irqs[i].service && lkpi_irqs[i].handle)
+		if (lkpi_irqs[i].service && lkpi_irqs[i].handle && !lkpi_irqs[i].gpu)
 			handles[count++] = lkpi_irqs[i].handle;
 	mutex_unlock(&lkpi_irq_lock);
 	for (unsigned int i = 0; i < count; i++)

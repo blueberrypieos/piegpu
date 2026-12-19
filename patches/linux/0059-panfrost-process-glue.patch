@@ -5,7 +5,7 @@ Description: Keep process-facing native operations inside the driver
  Hold the runtime power reference for the caller of pie_panfrost_wake.
 Author: Maxwell <Maxwell>
 Forwarded: not-needed
-Last-Update: 2026-12-15
+Last-Update: 2026-12-16
 
 --- /dev/null
 +++ b/drivers/gpu/drm/panfrost/pie_panfrost.c

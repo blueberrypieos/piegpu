@@ -227,7 +227,7 @@ int gpud_gpu_shutdown(void)
     int failed=gpud_gpu_device_error();
     if (failed) return failed;
     final_stop=1;
-    return driver_ops()->stop(1);
+    return driver_ops()->stop(2);
 }
 static int start_gpu(void)
 {
@@ -246,16 +246,10 @@ static int start_gpu(void)
     error = lkpi_module_init_drm_sched_fence_slab_init();
     if (error) goto fail;
     stage = 3;
-    gpud_minors_lock();
-    error = v3d_hooks->register_driver();
-    gpud_minors_unlock();
+    int registered = 0;
+    gpu_render = lkpi_gpu_bind(v3d_hooks->register_driver, "v3d", &registered, &error);
+    if (registered) stage = 4;
     if (error) goto fail;
-    stage = 4;
-    gpud_minors_lock();
-    error = lkpi_of_platform_populate();
-    gpud_minors_unlock();
-    if (error) goto fail;
-    gpu_render = gpud_find_minor(NULL, "v3d", DRM_MINOR_RENDER);
     if (gpu_render) gpu = gpu_render->dev;
     if (!gpu) { error=-ENODEV; goto fail; }
     pr_info("GPU bound version=%u process_page_bytes=%lu MMU_page_bytes=4096\n",to_v3d_dev(gpu)->ver,PAGE_SIZE);
@@ -370,6 +364,11 @@ static int v3d_open(struct gpu_session *s)
 {
     return gpu_render?gpud_drm_file_open(gpu_render,(void **)&s->file):-ENODEV;
 }
+static void open_cleanup(int error)
+{
+    int stopped=users?0:driver_ops()->stop(1);
+    if (stopped && stopped!=-EBUSY) pr_err("GPU stop after a failed open result=%d open=%d\n",stopped,error);
+}
 int gpud_gpu_open(unsigned int client_class,struct gpud_gpu_account *account,void **result)
 {
     *result=NULL;
@@ -387,13 +386,13 @@ int gpud_gpu_open(unsigned int client_class,struct gpud_gpu_account *account,voi
     else gpud_gpu_state_set(GPUD_GPU_RUNNING,0);
     if (error) return error;
     struct gpu_session *s=kzalloc(sizeof(*s),GFP_KERNEL);
-    if (!s) { int stopped=users?0:ops->stop(1); return stopped?:-ENOMEM; }
+    if (!s) { open_cleanup(-ENOMEM); return -ENOMEM; }
     s->budget=account;
     gpud_gpu_account_retain(account);
     error=ops->open(s);
     if (error) {
         gpud_gpu_account_release(s->budget); kfree(s);
-        int stopped=users?0:ops->stop(1); return stopped?:error;
+        open_cleanup(error); return error;
     }
     users++; collect_close=0;
     list_add_tail(&s->link,&sessions);
@@ -612,9 +611,10 @@ static int v3d_check(struct gpu_session *s,struct gpud_gpu_call *call,unsigned i
         else if (v->bcl_start!=v->bcl_end && !gpu_address(s,call->bos,call->bo_count,v->qts,64,4)) bad="qts";
         else if (v->bcl_start==v->bcl_end && (v->qma || v->qms || v->qts)) bad="tile";
         if (bad) {
-            static unsigned long long next_log;
-            if (!lkpi_log_due(&next_log,lkpi_darwin_uptime_ns())) return -EINVAL;
-            pr_err("V3D CL rejected %s bcl=%x-%x rcl=%x-%x qma=%x qms=%x qts=%x bos=%u\n",bad,v->bcl_start,v->bcl_end,v->rcl_start,v->rcl_end,v->qma,v->qms,v->qts,call->bo_count);
+            unsigned long long dropped;
+            if (!lkpi_log_due(&s->log_limit,lkpi_darwin_uptime_ns(),&dropped)) return -EINVAL;
+            pr_err("V3D CL rejected %s session=%llu bcl=%x-%x rcl=%x-%x qma=%x qms=%x qts=%x bos=%u dropped=%llu\n",bad,(unsigned long long)call->session,
+                v->bcl_start,v->bcl_end,v->rcl_start,v->rcl_end,v->qma,v->qms,v->qts,call->bo_count,dropped);
             for (unsigned int i=0;i<call->bo_count && i<16;i++) {
                 struct gpu_bo *bo=find_bo(s,call->bos[i]);
                 if (bo) pr_err("V3D CL bo %u handle=%u address=%llx size=%llx\n",i,bo->handle,(unsigned long long)bo->address,(unsigned long long)bo->size);
@@ -675,12 +675,12 @@ static int submit(struct gpu_session *s,struct gpud_gpu_call *call,const unsigne
     struct gpu_job *job=NULL;
     for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) if (!s->jobs[i].fence) { job=&s->jobs[i]; break; }
     if (!job) {
-        static unsigned long long next_log;
-        if (!lkpi_log_due(&next_log,lkpi_darwin_uptime_ns())) return -ENOSPC;
+        unsigned long long dropped;
+        if (!lkpi_log_due(&s->log_limit,lkpi_darwin_uptime_ns(),&dropped)) return -ENOSPC;
         unsigned int done=0;
         for (unsigned int i=0;i<GPUD_GPU_MAX_JOBS;i++) done+=!!dma_fence_is_signaled(s->jobs[i].fence);
-        pr_err("GPU jobs full session=%llu occupied=%u pending=%u signaled=%u\n",
-            (unsigned long long)call->session,GPUD_GPU_MAX_JOBS,GPUD_GPU_MAX_JOBS-done,done);
+        pr_err("GPU jobs full session=%llu occupied=%u pending=%u signaled=%u dropped=%llu\n",
+            (unsigned long long)call->session,GPUD_GPU_MAX_JOBS,GPUD_GPU_MAX_JOBS-done,done,dropped);
         return -ENOSPC;
     }
     unsigned int command=0;

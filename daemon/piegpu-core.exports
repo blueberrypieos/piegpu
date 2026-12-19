@@ -24,6 +24,7 @@ __printk
 _add_wait_queue
 _alloc_workqueue
 _aperture_remove_all_conflicting_devices
+_cancel_delayed_work
 _cancel_delayed_work_sync
 _cancel_work_sync
 _clk_disable
@@ -367,6 +368,7 @@ _lkpi_errno_from_bsd
 _lkpi_errno_to_bsd
 _lkpi_file_put
 _lkpi_get_user
+_lkpi_gpu_bind
 _lkpi_jiffies
 _lkpi_kfree
 _lkpi_kmalloc
@@ -459,6 +461,7 @@ _usleep_range_state
 _vmap
 _vunmap
 _wait_for_completion_timeout
+_work_busy
 _ww_mutex_lock
 _ww_mutex_lock_interruptible
 _ww_mutex_unlock

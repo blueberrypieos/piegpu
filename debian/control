@@ -34,7 +34,7 @@ Description: V3D GPU driver for pie-gpud
 
 Package: piegpu-panfrost
 Architecture: darwin-arm64
-Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 2), pie-gpud-driver-abi-1
+Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 4), pie-gpud-driver-abi-1
 Description: Panfrost GPU driver for pie-gpud
  A driver bundle that runs GPU jobs on Mali GPUs in pie-gpud. Mali uses
  verified kernel power and clock resources.

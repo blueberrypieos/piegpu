@@ -5,6 +5,7 @@
 #include <linux/types.h>
 #include <linux/list.h>
 #include <linux/dma-fence.h>
+#include <linux/ratelimit_types.h>
 #include "gpud_gpu_backend.h"
 struct file;
 struct dma_buf;
@@ -30,6 +31,7 @@ struct gpu_session {
     u64 bytes;
     int fault;
     struct gpud_gpu_budget *budget;
+    struct lkpi_log_limit log_limit;
 };
 struct gpud_gpu_driver_ops {
     int (*error)(struct gpu_session *);
