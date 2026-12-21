@@ -17,6 +17,8 @@ extern const struct piegpu_v3d_hooks piegpu_v3d_hooks;
 extern const struct gpud_gpu_driver_ops gpud_panfrost_ops;
 void piegpu_gpu_use_v3d(const struct piegpu_v3d_hooks *hooks);
 void piegpu_gpu_use(const struct gpud_gpu_driver_ops *ops);
+int piegpu_gpu_clock_get(struct gpud_driver_clock *clock);
+int piegpu_gpu_clock_set(unsigned long long rate_hz);
 #define PIEGPU_GPU_TABLE(info_fn) { \
     .initialize = gpud_gpu_initialize, .open = gpud_gpu_open, .call = gpud_gpu_call, .cancel = gpud_gpu_cancel, \
     .poll = gpud_gpu_poll, .publish_outputs = gpud_gpu_publish_outputs, .idle = gpud_gpu_idle, \

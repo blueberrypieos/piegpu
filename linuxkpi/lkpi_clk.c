@@ -82,6 +82,8 @@ struct clk_provider {
 
 static DEFINE_MUTEX(clk_lock);
 static LIST_HEAD(clk_cores);
+static unsigned long v3d_request;
+static bool v3d_restore_logged;
 static LIST_HEAD(clk_providers);
 
 static int
@@ -730,6 +732,44 @@ devm_clk_put(struct device *dev, struct clk *clk)
 }
 
 static int
+clk_v3d_apply(struct clk_core *core)
+{
+	unsigned long rate = clk_fw_get_rate(core->index);
+	unsigned long target = v3d_request;
+	if (target == 0 && lkpi_darwin_boot_arg("piedrm_v3d_maxclk", 1) != 0) {
+		unsigned long max = clk_fw_max_rate(core->index);
+		if (core->saved_rate == 0)
+			core->saved_rate = rate;
+		target = max > core->saved_rate ? max : core->saved_rate;
+	} else if (target == 0)
+		target = core->saved_rate;
+	else if (core->saved_rate == 0)
+		core->saved_rate = rate;
+	int ret = target != 0 && target != rate ? clk_fw_set_rate(core->index, target) : 0;
+	pr_info("clk: V3D's clock at %lu MHz (it was at %lu MHz)\n",
+	    clk_fw_get_rate(core->index) / 1000000, rate / 1000000);
+	return ret;
+}
+
+int
+lkpi_clk_v3d_request(unsigned long rate)
+{
+	struct clk_core *core;
+	int ret = 0;
+	mutex_lock(&clk_lock);
+	unsigned long previous = v3d_request;
+	v3d_request = rate;
+	list_for_each_entry(core, &clk_cores, node)
+		if (core->kind == CLK_KIND_FIRMWARE && core->index == RPI_FIRMWARE_V3D_CLK_ID &&
+		    core->prepare_count > 0 && ret == 0)
+			ret = clk_v3d_apply(core);
+	if (ret)
+		v3d_request = previous;
+	mutex_unlock(&clk_lock);
+	return ret;
+}
+
+static int
 clk_core_prepare(struct clk_core *core)
 {
 	if (core == NULL)
@@ -739,15 +779,11 @@ clk_core_prepare(struct clk_core *core)
 	int ret = clk_core_prepare(core->parent);
 	if (ret == 0 && core->kind == CLK_KIND_FIRMWARE)
 		ret = clk_fw_set_state(core->index, true);
-	if (ret == 0 && core->kind == CLK_KIND_FIRMWARE && core->index == RPI_FIRMWARE_V3D_CLK_ID &&
-	    lkpi_darwin_boot_arg("piedrm_v3d_maxclk", 1) != 0) {
-		unsigned long max = clk_fw_max_rate(core->index);
-		core->saved_rate = clk_fw_get_rate(core->index);
-		if (max > core->saved_rate)
-			clk_fw_set_rate(core->index, max);
-		pr_info("clk: V3D's clock at %lu MHz (it was at %lu MHz)\n",
-		    clk_fw_get_rate(core->index) / 1000000, core->saved_rate / 1000000);
-	}
+	if (ret == 0 && core->kind == CLK_KIND_FIRMWARE && core->index == RPI_FIRMWARE_V3D_CLK_ID)
+		if (clk_v3d_apply(core) && !v3d_restore_logged) {
+			pr_err("clk: V3D clock restore failed; using firmware rate\n");
+			v3d_restore_logged = true;
+		}
 	if (ret == 0 && core->ops && core->ops->prepare)
 		ret = core->ops->prepare(core->hw);
 	if (ret)
@@ -769,8 +805,10 @@ clk_core_unprepare(struct clk_core *core)
 	if (core->kind == CLK_KIND_FIRMWARE && core->index == RPI_FIRMWARE_M2MC_CLK_ID)
 		clk_fw_set_state(core->index, false);
 	if (core->kind == CLK_KIND_FIRMWARE && core->index == RPI_FIRMWARE_V3D_CLK_ID &&
-	    core->saved_rate != 0)
+	    core->saved_rate != 0) {
 		clk_fw_set_rate(core->index, core->saved_rate);
+		core->saved_rate = 0;
+	}
 	clk_core_unprepare(core->parent);
 }
 

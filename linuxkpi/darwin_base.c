@@ -177,6 +177,18 @@ static int mali_clock(lkpi_u64 *rate)
     return 0;
 }
 int lkpi_darwin_mali_clock(lkpi_u64 *rate) { return lkpi_errno_from_bsd(mali_clock(rate)); }
+int lkpi_darwin_gpu_clock(lkpi_u64 *rate, lkpi_u64 *minimum, lkpi_u64 *maximum)
+{
+    struct gpud_clock_info now, range;
+    *rate = *minimum = *maximum = 0;
+    int error = gpud_platform_clock_get(kPIEGfxClockGPU, 0, &now);
+    if (!error) error = gpud_platform_clock_get(kPIEGfxClockGPU, GPUD_CLOCK_RANGE, &range);
+    if (error) return lkpi_errno_from_bsd(error);
+    *rate = now.rate_hz;
+    *minimum = range.minimum_hz;
+    *maximum = range.maximum_hz;
+    return 0;
+}
 void *lkpi_darwin_gpu_alloc_account(lkpi_size_t size, lkpi_u64 mask, unsigned int flags,
     struct gpud_gpu_account *account, void **va, int *error)
 {

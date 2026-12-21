@@ -3,7 +3,7 @@ Section: admin
 Priority: optional
 Maintainer: Maxwell <maxwell@blueberrypieos.com>
 Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
- piedisplay-dev (>= 5), piegfx-dev (>= 1), patch, python3
+ piedisplay-dev (>= 6), piegfx-dev (>= 1), patch, python3
 Standards-Version: 4.7.3
 Homepage: https://github.com/blueberrypieos/piegpu
 Vcs-Git: https://github.com/blueberrypieos/piegpu.git
@@ -12,7 +12,7 @@ Rules-Requires-Root: no
 
 Package: piegpu-core
 Architecture: darwin-arm64
-Depends: piedisplay (>= 5), pie-gpud-driver-abi-1
+Depends: piedisplay (>= 6), pie-gpud-driver-abi-1
 Description: shared library of the GPU and display drivers for pie-gpud
  The library that the piegpu driver bundles share in the pie-gpud process.
  It holds the Linux kernel interfaces, the DRM core, the GPU scheduler and
@@ -20,21 +20,21 @@ Description: shared library of the GPU and display drivers for pie-gpud
 
 Package: piegpu-vc4
 Architecture: darwin-arm64
-Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 5), pie-gpud-driver-abi-1
+Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 6), pie-gpud-driver-abi-1
 Description: vc4 display driver for pie-gpud
  A driver bundle that gives pie-gpud the vc4 display and console on
  Raspberry Pi boards.
 
 Package: piegpu-v3d
 Architecture: darwin-arm64
-Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 5), pie-gpud-driver-abi-1
+Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 6), pie-gpud-driver-abi-1
 Description: V3D GPU driver for pie-gpud
  A driver bundle that runs GPU jobs on the V3D GPU of Raspberry Pi boards
  in pie-gpud.
 
 Package: piegpu-panfrost
 Architecture: darwin-arm64
-Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 5), pie-gpud-driver-abi-1
+Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 6), pie-gpud-driver-abi-1
 Description: Panfrost GPU driver for pie-gpud
  A driver bundle that runs GPU jobs on Mali GPUs in pie-gpud. Mali uses
  verified kernel power and clock resources.

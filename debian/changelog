@@ -1,3 +1,14 @@
+piegpu (6) blueberry-pie-os; urgency=medium
+
+  * Add GPU clock control to the V3D and Panfrost drivers. V3D offers the
+    firmware's minimum rate, each 100 MHz step and its maximum. Panfrost
+    offers the fixed rate of the board. The chosen rate stays in force
+    across GPU power changes. Rejected rates leave the last accepted rate
+    in force. GPU work continues if the firmware rejects a rate after idle.
+    Require piedisplay 6 for the clock setting rollback.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 07:47:00 +0000
+
 piegpu (5) blueberry-pie-os; urgency=medium
 
   * Check the DMA32 constraint of a shared-memory mapping against the mask

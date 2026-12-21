@@ -408,6 +408,8 @@ _of_property_read_string
 _of_property_read_variable_u32_array
 _piegpu_command
 _piegpu_command_check
+_piegpu_gpu_clock_get
+_piegpu_gpu_clock_set
 _piegpu_gpu_reach_session
 _piegpu_gpu_state_set
 _piegpu_gpu_suspend_drain

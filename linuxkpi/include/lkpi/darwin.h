@@ -30,6 +30,8 @@ static inline int lkpi_darwin_mali_suspend(void)
     return lkpi_errno_from_bsd(gpud_platform_gpu_power(GPUD_POWER_SUSPEND, NULL));
 }
 int lkpi_darwin_mali_clock(lkpi_u64 *rate);
+int lkpi_darwin_gpu_clock(lkpi_u64 *rate, lkpi_u64 *minimum, lkpi_u64 *maximum);
+int lkpi_clk_v3d_request(unsigned long rate);
 static inline int lkpi_darwin_v3d_power(unsigned int operation, unsigned int *state)
 {
     return lkpi_errno_from_bsd(gpud_platform_gpu_power(operation, state));

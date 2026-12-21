@@ -35,6 +35,7 @@
 #include "gpud_device.h"
 #include "gpud_gpu_suspend.h"
 #include <lkpi/panfrost.h>
+#include "piegpu_bundle.h"
 #define ABI(a,b) _Static_assert(sizeof(struct a) == sizeof(struct b), "V3D payload size")
 ABI(gpud_gpu_get_param,drm_v3d_get_param);
 ABI(gpud_gpu_submit_cl,drm_v3d_submit_cl);
@@ -74,6 +75,58 @@ unsigned int gpud_gpu_driver(void) { return selected_kind; }
 void piegpu_gpu_use_v3d(const struct piegpu_v3d_hooks *hooks)
 {
     v3d_hooks=hooks; selected=&v3d_ops; selected_kind=GPUD_GPU_DRIVER_V3D;
+}
+#define PIEGPU_CLOCK_STEP_HZ 100000000ULL
+static unsigned long long clock_request,clock_accepted;
+static int clock_pending;
+int piegpu_gpu_clock_get(struct gpud_driver_clock *clock)
+{
+    memset(clock,0,sizeof(*clock));
+    if (broken) return broken;
+    if (selected_kind==GPUD_GPU_DRIVER_PANFROST) {
+        lkpi_u64 rate=0;
+        int error=lkpi_darwin_mali_clock(&rate);
+        if (error) return error;
+        *clock=(struct gpud_driver_clock){.rate_hz=rate,.minimum_hz=rate,.maximum_hz=rate,.request_hz=clock_request,.count=1};
+        clock->presets[0]=rate;
+        return 0;
+    }
+    if (selected_kind!=GPUD_GPU_DRIVER_V3D) return -EOPNOTSUPP;
+    lkpi_u64 rate=0,minimum=0,maximum=0;
+    int error=lkpi_darwin_gpu_clock(&rate,&minimum,&maximum);
+    if (error) return error;
+    if (!minimum || maximum<minimum) return -EIO;
+    *clock=(struct gpud_driver_clock){.rate_hz=rate,.minimum_hz=minimum,.maximum_hz=maximum,.request_hz=clock_request};
+    clock->presets[clock->count++]=minimum;
+    for (unsigned long long step=(minimum/PIEGPU_CLOCK_STEP_HZ+1)*PIEGPU_CLOCK_STEP_HZ;
+         step<maximum && clock->count<GPUD_DRIVER_CLOCK_PRESETS-1;step+=PIEGPU_CLOCK_STEP_HZ)
+        clock->presets[clock->count++]=step;
+    if (maximum>minimum) clock->presets[clock->count++]=maximum;
+    return 0;
+}
+int piegpu_gpu_clock_set(unsigned long long rate_hz)
+{
+    struct gpud_driver_clock clock;
+    int error=piegpu_gpu_clock_get(&clock);
+    if (error) return error;
+    int preset=!rate_hz;
+    for (unsigned int i=0;i<clock.count;i++) if (clock.presets[i]==rate_hz) preset=1;
+    if (!preset) return -EINVAL;
+    if (selected_kind==GPUD_GPU_DRIVER_V3D) {
+        if (suspended) clock_pending=1;
+        else {
+            lkpi_darwin_io_begin();
+            error=lkpi_clk_v3d_request((unsigned long)rate_hz);
+            int access_error=lkpi_darwin_io_end();
+            if (!error) error=access_error;
+            if (error) return error;
+            clock_pending=0;
+            clock_accepted=rate_hz;
+        }
+    }
+    clock_request=rate_hz;
+    pr_info("GPU clock request=%llu pending=%d\n",rate_hz,clock_pending);
+    return 0;
 }
 void piegpu_gpu_use(const struct gpud_gpu_driver_ops *ops)
 {
@@ -157,6 +210,8 @@ int gpud_gpu_initialize(void) { return driver_ops()->initialize(); }
 static int resume_gpu(const struct gpud_gpu_call *call)
 {
     int error=broken ?: gpud_gpu_retirement_error();
+    int clock_error=0;
+    unsigned long long rejected_clock=0;
     if (error) return error;
     gpu_activity();
     if (!suspended) return 0;
@@ -172,8 +227,16 @@ static int resume_gpu(const struct gpud_gpu_call *call)
         gpud_gpu_state_set(GPUD_GPU_RESETTING,0);
         error=gpu_power_on();
         if (!error) error=v3d_hooks->power_resume(gpu->dev);
+        if (!error && clock_pending) {
+            rejected_clock=clock_request;
+            clock_error=lkpi_clk_v3d_request((unsigned long)clock_request);
+            clock_pending=0;
+            if (clock_error) clock_request=clock_accepted;
+            else clock_accepted=clock_request;
+        }
         int access_error=lkpi_darwin_io_end();
         if (!error) error=access_error;
+        if (clock_error) gpud_gpu_clock_rejected(rejected_clock,clock_accepted,clock_error);
         gpud_phase("gpu.request.resume.end",call->session,error);
     }
     if (error) {
