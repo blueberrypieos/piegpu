@@ -131,7 +131,6 @@ static inline bool page_range_contiguous(const struct page *page, unsigned long 
 #define folio_test_dirty(f) false
 #define folio_test_large(f) false
 #define folio_order(f) 0
-static inline gfp_t mapping_gfp_constraint(struct address_space *mapping, gfp_t gfp_mask) { return gfp_mask; }
 static inline void get_page(struct page *page) { atomic_inc(&page->_refcount); }
 void put_page(struct page *page);
 #define set_page_dirty(p) do { } while (0)

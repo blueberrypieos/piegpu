@@ -1,3 +1,11 @@
+piegpu (5) blueberry-pie-os; urgency=medium
+
+  * Check the DMA32 constraint of a shared-memory mapping against the mask
+    of that mapping. V3D binner overflow memory then allocates on the
+    Raspberry Pi 4 and 5.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 05:24:09 +0000
+
 piegpu (4) blueberry-pie-os; urgency=medium
 
   * Fail the output points of a GPU job that faulted, failed to submit or

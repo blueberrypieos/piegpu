@@ -147,6 +147,7 @@ static inline unsigned long invalidate_mapping_pages(struct address_space *mappi
 static inline void mapping_clear_unevictable(struct address_space *mapping) { }
 static inline gfp_t mapping_gfp_mask(struct address_space *mapping) { return mapping->gfp_mask; }
 static inline void mapping_set_gfp_mask(struct address_space *m, gfp_t mask) { m->gfp_mask = mask; }
+static inline gfp_t mapping_gfp_constraint(struct address_space *mapping, gfp_t gfp_mask) { return mapping_gfp_mask(mapping) & gfp_mask; }
 #define file_accessed(f) do { } while (0)
 #define FILE_LOCKED 1
 struct file *file_clone_open(struct file *file);
