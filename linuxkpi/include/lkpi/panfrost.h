@@ -14,10 +14,16 @@ void *lkpi_panfrost_pool_alloc(struct lkpi_panfrost_pool *,size_t,gfp_t);
 void lkpi_panfrost_pool_free(struct lkpi_panfrost_pool *,void *,size_t);
 phys_addr_t lkpi_panfrost_table_bus(const void *address);
 void *lkpi_panfrost_table_cpu(phys_addr_t address);
+void lkpi_panfrost_table_clean(const void *address, size_t size);
+u64 lkpi_panfrost_heap_generation(void);
+void lkpi_panfrost_table_refill(u64 generation);
+void lkpi_panfrost_table_reclaim(void);
 struct address_space;
 struct page;
 struct gpud_gpu_budget;
 int lkpi_panfrost_heap_attach(struct address_space *mapping, struct gpud_gpu_budget *budget, u64 size);
 void lkpi_panfrost_heap_detach(struct address_space *mapping);
 struct page *lkpi_panfrost_heap_page(struct address_space *mapping, pgoff_t index);
+void lkpi_panfrost_heap_refill(void);
+void lkpi_panfrost_heap_reclaim(void);
 #endif

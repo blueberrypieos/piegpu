@@ -1,3 +1,15 @@
+piegpu (7) blueberry-pie-os; urgency=medium
+
+  * Keep spare heap memory for Mali GPU jobs. Refill it after each fault.
+    Allow each job 500 ms plus up to 20 seconds for heap faults.
+    Large draws could lose the device, most often with full memory.
+  * Check the input and output texels of V3D raster and tiled copies.
+    Accept 8-bit and 16-bit texels at addresses that are not multiples
+    of 4. These copies could lose the device. Chroma addresses, mipmap
+    levels and other formats keep the old check.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 07:00:00 +0000
+
 piegpu (6) blueberry-pie-os; urgency=medium
 
   * Add GPU clock control to the V3D and Panfrost drivers. V3D offers the

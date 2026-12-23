@@ -52,6 +52,7 @@ struct gpud_gpu_driver_ops {
     int (*collect)(void);
     void (*cancel)(struct gpu_session *);
     void (*stats)(struct gpud_gpu_stats *);
+    void (*reclaim_reserves)(void);
     int (*reclaim)(unsigned long long);
     int (*suspend)(unsigned long long);
     int (*resume)(unsigned int);

@@ -358,6 +358,8 @@ Files-Included:
  patches/linux/0073-panfrost-system-suspend.patch
  patches/linux/0074-panfrost-unpowered-stop.patch
  patches/linux/0075-v3d-submission-errors.patch
+ patches/linux/0076-panfrost-table-cleaning.patch
+ patches/linux/0077-panfrost-heap-fault-time.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -977,6 +979,7 @@ Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2015 Broadcom / 20
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0055-cached-private-page-tables.patch
+ patches/linux/0076-panfrost-table-cleaning.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2014 ARM Limited
 License: BSD-2-Clause AND GPL-2.0-only
 
@@ -1028,6 +1031,10 @@ License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0065-panfrost-checked-table-publication.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Collabora ltd. / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org>
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0077-panfrost-heap-fault-time.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2019 Collabora ltd. / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> / 2018 Marty E. Plummer <hanetzer@startmail.com> / 2015 Advanced Micro Devices, Inc.
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0056-panfrost-imports-and-heaps.patch

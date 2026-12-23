@@ -55,6 +55,15 @@ address. Only buffers named in the submission get references and reservation
 handling for that job. Clients must name every buffer used by the job,
 including intermediate buffers in a chain.
 
+A TFU address can start at any texel. From 4 bytes per texel it is a multiple
+of 4. Tiled addresses are multiples of 64. For raster and tiled copies,
+all input texels must fit in one declared buffer. All output texels
+must fit in the first buffer.
+Clients should leave 64 bytes after the input. The TFU can read ahead
+into unmapped memory. The service does not check those extra bytes.
+For chroma addresses, mipmap levels or other formats the service checks
+only the first 4 bytes at each address and requires a multiple of 4.
+
 Panfrost supports parameter queries, job-chain submission and sparse heaps.
 A job-chain address must lie within a declared ordinary BO. A sparse heap
 uses NOEXEC and ALLOC_ON_FAULT. Its backing grows in 2 MiB chunks.
@@ -89,10 +98,11 @@ Panfrost releases backing while the GPU is suspended. When PIEGfx grants the
 Mali address-space extension, Panfrost also releases an object while the GPU
 runs, once no GPU mapping of it remains. The release names the address spaces
 that mapped the object. A failed release turns the extension off, and the
-backing then waits for a suspended GPU. When an import
-finds no room, the service stops taking requests for up to one second. It waits
-for submitted jobs, suspends the GPU, releases retired backing and retries.
-It retries at most three times and only while backing is released.
+backing then waits for a suspended GPU. When an import finds no room,
+Panfrost gives up spare heap chunks and page tables first. If that frees
+no space, the service waits up to one second for submitted jobs. Once they
+finish, it suspends the GPU and releases retired backing.
+It retries the import at most three times and only while backing is released.
 An import under retirement pressure drains the same way before admission.
 The configuration format and defaults are described in README.md.
 
@@ -116,6 +126,10 @@ a minute while releases happen, and in total at shutdown.
 Resume restores the MMU and interrupts before a context can run.
 Panfrost retries a job once if it times out before the hardware starts it.
 A second timeout before start fails the job with ETIMEDOUT.
+Panfrost allows 500 ms of running time plus up to 20 seconds for heap faults.
+The client gets ECANCELED for a hung job and ETIMEDOUT if the job cannot
+restart within 20.5 seconds of its first start.
+Long heap faults can make pie-gpud refuse a system suspend.
 On the RK3566 a system suspend first asks pie-gpud through PIEGfx.
 If job recovery holds the queues, pie-gpud refuses the suspend.
 The GPU service stops the Panfrost job queues and gives running jobs one second
@@ -167,8 +181,10 @@ preparation fails like a power failure.
 
 PIEGfx supplies the target DMA mask and reach flag. Native hardware checks
 may reject an inconsistent target. They cannot widen that mask.
-Every allocation selects cached or write-combined storage. Cache publication
-and CPU access use SyncBuffer. GPU MMIO is mapped only while powered.
+Every allocation selects cached or write-combined storage. The process
+cleans Mali page tables directly. EL0 must be able to issue DC CIVAC.
+Other cache publication and CPU access use SyncBuffer.
+GPU MMIO is mapped only while powered.
 V3D and Mali power transitions drain interrupt handlers and checked register
 access before unmapping every GPU register region. Driver addresses remain
 opaque logical tokens. Each checked access resolves through the current

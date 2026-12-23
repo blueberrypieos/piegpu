@@ -319,6 +319,7 @@ static int pf_resume(unsigned int flags)
 const struct gpud_gpu_driver_ops gpud_panfrost_ops={
     .error=pf_session_error,.initialize=pf_initialize,.due=pf_due,.start=pf_start,.stop=pf_stop,.open=pf_open,.close=pf_close,.closed=pf_closed,
     .check_import=pf_check_import,.import=pf_import,.check=pf_check,.submit=pf_submit,.param=pf_param,.heap=pf_heap,.extra=pf_extra,
-    .collect=pf_collect,.cancel=pf_cancel,.stats=pf_stats,.reclaim=pf_reclaim,
+    .collect=pf_collect,.cancel=pf_cancel,.stats=pf_stats,
+    .reclaim_reserves=lkpi_panfrost_heap_reclaim,.reclaim=pf_reclaim,
     .suspend=pf_suspend,.resume=pf_resume
 };

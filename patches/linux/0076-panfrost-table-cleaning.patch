@@ -1,0 +1,31 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Clean Panfrost page-table entries in the process
+ A page-table update cleans its cache lines through the cached mapping
+ of the table in pie-gpud. A page fault maps its memory while another
+ thread allocates GPU memory in the kernel.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-22
+
+--- a/drivers/iommu/io-pgtable-arm.c
++++ b/drivers/iommu/io-pgtable-arm.c
+@@ -7,6 +7,7 @@
+  * Author: Will Deacon <will.deacon@arm.com>
+  */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Clean table entries through the process mapping (GPL-2.0 section 2(a)). */
+ 
+ 
+ #define pr_fmt(fmt)	"arm-lpae io-pgtable: " fmt
+@@ -273,8 +274,7 @@
+ static void __arm_lpae_sync_pte(arm_lpae_iopte *ptep, int num_entries,
+ 				struct io_pgtable_cfg *cfg)
+ {
+-	dma_sync_single_for_device(cfg->iommu_dev, __arm_lpae_dma_addr(ptep),
+-				   sizeof(*ptep) * num_entries, DMA_TO_DEVICE);
++	lkpi_panfrost_table_clean(ptep, sizeof(*ptep) * num_entries);
+ }
+ 
+ static void __arm_lpae_clear_pte(arm_lpae_iopte *ptep, struct io_pgtable_cfg *cfg, int num_entries)

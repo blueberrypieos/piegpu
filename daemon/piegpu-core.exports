@@ -20,6 +20,7 @@ ___drmm_universal_plane_alloc
 ___init_waitqueue_head
 ___platform_driver_register
 ___platform_register_drivers
+___wake_up
 __printk
 _add_wait_queue
 _alloc_workqueue
@@ -79,7 +80,6 @@ _dma_resv_add_fence
 _dma_resv_get_singleton
 _dma_resv_reserve_fences
 _dma_resv_wait_timeout
-_dma_sync_single_for_device
 _dma_to_phys
 _dma_unmap_sgtable
 _drm_add_modes_noedid
@@ -294,6 +294,7 @@ _drmm_encoder_init
 _drmm_kmalloc
 _drmm_mode_config_init
 _enable_irq
+_finish_wait
 _flush_workqueue
 _get_device
 _gpud_connector_fallback_mode
@@ -346,6 +347,7 @@ _idr_destroy
 _idr_find
 _idr_for_each
 _idr_remove
+_init_wait_entry
 _kern_unmount
 _kfree_const
 _kmemdup
@@ -438,6 +440,7 @@ _pm_runtime_put_autosuspend
 _pm_runtime_put_sync
 _pm_runtime_resume_and_get
 _pm_runtime_suspend
+_prepare_to_wait_event
 _put_device
 _put_page
 _queue_delayed_work_on
@@ -449,6 +452,7 @@ _rpi_firmware_clk_get_max_rate
 _rpi_firmware_find_node
 _rpi_firmware_get
 _rpi_firmware_put
+_schedule_timeout
 _sg_alloc_table_from_pages_segment
 _sg_free_table
 _sized_strscpy

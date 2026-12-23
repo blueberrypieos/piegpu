@@ -92,4 +92,7 @@ The PRIME patch passes explicit flags. The V3D target patch bounds native DMA.
 - `0071-vc4-gen6-async-address.patch`
 - `0072-client-full-size-modes.patch`
 - `0073-panfrost-system-suspend.patch`
+- `0074-panfrost-unpowered-stop.patch`
 - `0075-v3d-submission-errors.patch`
+- `0076-panfrost-table-cleaning.patch`
+- `0077-panfrost-heap-fault-time.patch`

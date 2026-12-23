@@ -1,0 +1,283 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Leave served heap faults out of the job time limit
+ Each job gets 500 ms of running time and up to 20 seconds of fault
+ credit across all starts. Faults count device-wide because the handler
+ cannot cheaply identify the slot. Recheck the job after its remaining
+ time. Cancel the hung job and restart other jobs until 20.5 seconds
+ after their first start. Refill the heap reserve after each fault.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-22
+
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -5,6 +5,7 @@
+ /* Modified 2026-12-06: Propagate power failures and preserve runtime retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Keep pooled tables and mapping failures within their session (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-09: Record the sessions that map each GPU object (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Record the time spent on heap faults (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Mark a device stopped while its power is off, and refuse resets once it stops (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __PANFROST_DEVICE_H__
+@@ -131,6 +132,8 @@
+ 	int gpud_error;
+ 	bool gpud_unpowered;
+ 	bool gpud_stopping;
++	u64 gpud_fault_ns;
++	u64 gpud_fault_since;
+ 	struct device *dev;
+ 	struct drm_device *ddev;
+ 	struct platform_device *pdev;
+--- a/drivers/gpu/drm/panfrost/panfrost_job.h
++++ b/drivers/gpu/drm/panfrost/panfrost_job.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /* Copyright 2019 Collabora ltd. */
+ /* Modified 2026-12-15: Track hardware starts and timeout retries per job (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Track run time and fault credit across job restarts (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-29: Use bounded process GPU storage and kernel power control (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __PANFROST_JOB_H__
+@@ -18,6 +19,12 @@
+ 	bool gpud_started;
+ 	bool gpud_timeout;
+ 	bool gpud_retried;
++	bool gpud_running;
++	u64 gpud_run_since;
++	u64 gpud_fault_base;
++	u64 gpud_run_ns;
++	u64 gpud_credit_ns;
++	u64 gpud_deadline;
+ 	struct drm_sched_job base;
+ 
+ 	struct kref refcount;
+@@ -55,5 +62,7 @@
+ void panfrost_job_enable_interrupts(struct panfrost_device *pfdev);
+ void panfrost_job_suspend_irq(struct panfrost_device *pfdev);
+ int panfrost_job_is_idle(struct panfrost_device *pfdev);
++void pie_panfrost_fault_begin(struct panfrost_device *pfdev);
++void pie_panfrost_fault_end(struct panfrost_device *pfdev);
+ 
+ #endif
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -9,6 +9,7 @@
+ /* Modified 2026-12-15: Serialize scheduler recovery with system suspend (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-16: Drain completed jobs and rearm pending job timeouts (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Stop recovery and the interrupts before scheduler teardown, serialize the drain and runtime suspend with reset, hold Mali power and the queue lock through timeout recovery, check for GPU failure before each job interrupt scan, and stop a device whose power is off (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Limit run time and heap fault credit across job restarts (GPL-2.0 section 2(a)). */
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -35,6 +36,7 @@
+ #include "panfrost_dump.h"
+ 
+ #define JOB_TIMEOUT_MS 500
++#define PIE_FAULT_CREDIT_NS (20 * NSEC_PER_SEC)
+ 
+ #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
+ #define job_read(dev, reg) readl(dev->iomem + (reg))
+@@ -166,6 +168,58 @@
+ 	return (f->seqno & 1) ? JS_CONFIG_JOB_CHAIN_FLAG : 0;
+ }
+ 
++static u64 pie_panfrost_fault_time(struct panfrost_device *pfdev, u64 now)
++{
++	return pfdev->gpud_fault_ns +
++	       (pfdev->gpud_fault_since ? now - pfdev->gpud_fault_since : 0);
++}
++
++static void pie_panfrost_job_time(struct panfrost_job *job, bool running)
++{
++	u64 now = ktime_get_ns();
++	u64 faults = pie_panfrost_fault_time(job->pfdev, now);
++
++	if (job->gpud_running) {
++		job->gpud_run_ns += now - job->gpud_run_since;
++		job->gpud_credit_ns += faults - job->gpud_fault_base;
++		job->gpud_credit_ns = min_t(u64, job->gpud_credit_ns, PIE_FAULT_CREDIT_NS);
++	}
++	if (running && !job->gpud_deadline)
++		job->gpud_deadline = now + JOB_TIMEOUT_MS * NSEC_PER_MSEC + PIE_FAULT_CREDIT_NS;
++	job->gpud_run_since = now;
++	job->gpud_fault_base = faults;
++	job->gpud_running = running;
++}
++
++static long pie_panfrost_job_time_left(struct panfrost_job *job)
++{
++	u64 limit, left;
++
++	if (!job->gpud_running)
++		return 0;
++	pie_panfrost_job_time(job, true);
++	limit = JOB_TIMEOUT_MS * NSEC_PER_MSEC + job->gpud_credit_ns;
++	if (job->gpud_run_ns >= limit || job->gpud_run_since >= job->gpud_deadline)
++		return 0;
++	left = min_t(u64, limit - job->gpud_run_ns, job->gpud_deadline - job->gpud_run_since);
++	return nsecs_to_jiffies(left) ?: 1;
++}
++
++void pie_panfrost_fault_begin(struct panfrost_device *pfdev)
++{
++	spin_lock(&pfdev->js->job_lock);
++	pfdev->gpud_fault_since = ktime_get_ns();
++	spin_unlock(&pfdev->js->job_lock);
++}
++
++void pie_panfrost_fault_end(struct panfrost_device *pfdev)
++{
++	spin_lock(&pfdev->js->job_lock);
++	pfdev->gpud_fault_ns += ktime_get_ns() - pfdev->gpud_fault_since;
++	pfdev->gpud_fault_since = 0;
++	spin_unlock(&pfdev->js->job_lock);
++}
++
+ static struct panfrost_job *
+ panfrost_dequeue_job(struct panfrost_device *pfdev, int slot)
+ {
+@@ -183,8 +237,11 @@
+ 	if (job->requirements & PANFROST_JD_REQ_CYCLE_COUNT || job->is_profiled)
+ 		panfrost_cycle_counter_put(pfdev);
+ 
++	pie_panfrost_job_time(job, false);
+ 	pfdev->jobs[slot][0] = pfdev->jobs[slot][1];
+ 	pfdev->jobs[slot][1] = NULL;
++	if (pfdev->jobs[slot][0] && !atomic_read(&pfdev->reset.pending))
++		pie_panfrost_job_time(pfdev->jobs[slot][0], true);
+ 
+ 	return job;
+ }
+@@ -217,6 +274,9 @@
+ 	int ret;
+ 
+ retry:
++	if (job->gpud_deadline && ktime_get_ns() >= job->gpud_deadline)
++		return -ETIMEDOUT;
++
+ 	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
+ 
+ 	ret = pm_runtime_resume_and_get(pfdev->dev);
+@@ -284,6 +344,8 @@
+ 		}
+ 
+ 		job_write(pfdev, JS_COMMAND_NEXT(js), JS_COMMAND_START);
++		if (!subslot)
++			pie_panfrost_job_time(job, true);
+ 		job->gpud_started = true;
+ 		dev_dbg(pfdev->dev,
+ 			"JS: Submitting atom %p to js[%d][%d] with head=0x%llx AS %d",
+@@ -736,6 +798,7 @@
+ 	spin_lock(&pfdev->js->job_lock);
+ 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
+ 		for (j = 0; j < ARRAY_SIZE(pfdev->jobs[0]) && pfdev->jobs[i][j]; j++) {
++			pie_panfrost_job_time(pfdev->jobs[i][j], false);
+ 			if (pfdev->jobs[i][j]->requirements & PANFROST_JD_REQ_CYCLE_COUNT ||
+ 			    pfdev->jobs[i][j]->is_profiled)
+ 				panfrost_cycle_counter_put(pfdev->jobs[i][j]->pfdev);
+@@ -818,6 +881,11 @@
+ 		dev_warn(pfdev->dev, "job timeout before start js=%d retry=%d\n", js, retry);
+ 		return DRM_GPU_SCHED_STAT_NO_HANG;
+ 	}
++	sched_job->gpud_timeout_delay = pie_panfrost_job_time_left(job);
++	if (sched_job->gpud_timeout_delay) {
++		spin_unlock(&pfdev->js->job_lock);
++		return DRM_GPU_SCHED_STAT_NO_HANG;
++	}
+ 	spin_unlock(&pfdev->js->job_lock);
+ 
+ 	/*
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-12-06: Propagate page-table publication failures to the owning MMU (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-09: Record the sessions that map each GPU object (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-16: Detach idle address spaces for system suspend (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Time heap faults and refill the heap reserve after them (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Stop a device whose power is off, and take a runtime power reference for page-table flushes and context teardown only while Mali is active (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+@@ -29,6 +30,7 @@
+ #include <linux/sizes.h>
+ 
+ #include "panfrost_device.h"
++#include "panfrost_job.h"
+ #include "panfrost_mmu.h"
+ #include "panfrost_gem.h"
+ #include "panfrost_features.h"
+@@ -882,8 +884,12 @@
+ 
+ 		/* Page fault only */
+ 		ret = -1;
+-		if ((status & mask) == BIT(as) && (exception_type & 0xF8) == 0xC0)
++		if ((status & mask) == BIT(as) && (exception_type & 0xF8) == 0xC0) {
++			pie_panfrost_fault_begin(pfdev);
+ 			ret = panfrost_mmu_map_fault_addr(pfdev, as, addr);
++			pie_panfrost_fault_end(pfdev);
++			lkpi_panfrost_heap_refill();
++		}
+ 
+ 		if (ret) {
+ 			/* terminal fault, print info about the fault */
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -21,6 +21,8 @@
+  *
+  */
+ 
++/* Modified 2026-12-22: Let a job request an earlier timeout check. */
++
+ #ifndef _DRM_GPU_SCHEDULER_H_
+ #define _DRM_GPU_SCHEDULER_H_
+ 
+@@ -362,6 +364,7 @@
+ 	/** @last_dependency: tracks @dependencies as they signal */
+ 	unsigned int			last_dependency;
+ 	atomic_t			karma;
++	long				gpud_timeout_delay;
+ 
+ 	struct spsc_node		queue_node;
+ 	struct list_head		list;
+--- a/drivers/gpu/drm/scheduler/sched_main.c
++++ b/drivers/gpu/drm/scheduler/sched_main.c
+@@ -21,6 +21,8 @@
+  *
+  */
+ 
++/* Modified 2026-12-22: Rearm a deferred timeout for the time left on the job. */
++
+ /**
+  * DOC: Overview
+  *
+@@ -531,6 +533,9 @@
+ 	 * pending list, but never freed.
+ 	 */
+ 	drm_sched_run_free_queue(sched);
++	if (sched->timeout != MAX_SCHEDULE_TIMEOUT)
++		mod_delayed_work(sched->timeout_wq, &sched->work_tdr,
++				 job->gpud_timeout_delay ?: sched->timeout);
+ 	spin_unlock(&sched->job_list_lock);
+ }
+ 
+@@ -557,6 +562,7 @@
+ 		list_del_init(&job->list);
+ 		spin_unlock(&sched->job_list_lock);
+ 
++		job->gpud_timeout_delay = 0;
+ 		status = job->sched->ops->timedout_job(job);
+ 
+ 		/*
+@@ -568,8 +574,10 @@
+ 			sched->free_guilty = false;
+ 		}
+ 
+-		if (status == DRM_GPU_SCHED_STAT_NO_HANG)
++		if (status == DRM_GPU_SCHED_STAT_NO_HANG) {
+ 			drm_sched_job_reinsert_on_false_timeout(sched, job);
++			return;
++		}
+ 	} else {
+ 		spin_unlock(&sched->job_list_lock);
+ 	}

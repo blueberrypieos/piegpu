@@ -655,6 +655,61 @@ static int gpu_dependency_install(struct gpu_session *s,struct dma_fence *fence,
     drm_syncobj_put(object);
     return 0;
 }
+enum { TFU_RASTER=0, TFU_LINEARTILE=3, TFU_UBLINEAR_1=4, TFU_UBLINEAR_2=5, TFU_UIF=6, TFU_UIF_XOR=7 };
+struct tfu_side { u32 layout,stride,alignment; u64 bytes; };
+static void tfu_extent(struct tfu_side *side,u32 texel,u32 width,u32 height)
+{
+    const u32 tile_width=texel<=2?8:texel<=8?4:2,tile_height=64/texel/tile_width;
+    u32 columns=DIV_ROUND_UP(width,tile_width),rows=DIV_ROUND_UP(height,tile_height),blocks=DIV_ROUND_UP(rows,2);
+    side->bytes=0; side->alignment=64;
+    switch (side->layout) {
+    case TFU_RASTER:
+        side->alignment=min(texel,4U);
+        side->bytes=((u64)(height-1)*side->stride+width)*texel;
+        break;
+    case TFU_LINEARTILE: side->bytes=(u64)columns*rows*64; break;
+    case TFU_UBLINEAR_1: if (columns<=2) side->bytes=(u64)blocks*256; break;
+    case TFU_UBLINEAR_2: if (columns<=4) side->bytes=(u64)blocks*512; break;
+    case TFU_UIF:
+    case TFU_UIF_XOR:
+        columns=DIV_ROUND_UP(columns,8);
+        if (side->layout==TFU_UIF_XOR && columns>1) blocks=ALIGN(blocks,32);
+        side->bytes=((u64)(columns-1)*max(side->stride,blocks)+blocks)*1024;
+        break;
+    }
+}
+static bool tfu_sides(const struct gpud_gpu_submit_tfu *v,int version,struct tfu_side *input,struct tfu_side *output)
+{
+    static const u8 texel_bytes[]={1,1,2,2,4,4,2,2,2,4,2,2,4,4,8,8,2,4,8,4,4,[29]=4,8,16,
+        [96]=1,1,2,2,4,4,2,2,4,4,8,8,4,4,8,8,16,16};
+    const u32 width=v->ios&0xffff,height=v->ios>>16;
+    u32 type,format;
+    if (v->ica || v->iua || v->iis>>16) return false;
+    if (version<71) {
+        if ((v->icfg&0x301fe) || (v->ioa&7)) return false;
+        type=(v->icfg>>9)&0x7f; format=(v->icfg>>18)&15;
+        if (format && format<11) return false;
+        input->layout=format?format-8:TFU_RASTER;
+        output->layout=(v->ioa>>3)&7;
+        if (output->layout<TFU_LINEARTILE) return false;
+    } else {
+        if ((v->icfg&0xf800fffe) || (v->v71.ioc&0xfff)) return false;
+        type=(v->icfg>>16)&0x7f; input->layout=(v->icfg>>23)&15;
+        output->layout=(v->v71.ioc>>12)&15;
+    }
+    if (type>=ARRAY_SIZE(texel_bytes) || !texel_bytes[type] || input->layout==1 || input->layout==2 || input->layout>TFU_UIF_XOR ||
+        output->layout==1 || output->layout==2 || output->layout>TFU_UIF_XOR) return false;
+    const u32 texel=texel_bytes[type],block_height=texel==1?16:texel<=4?8:4;
+    input->stride=v->iis; output->stride=v->v71.ioc>>16;
+    if (version<71) output->stride=DIV_ROUND_UP(height,block_height)+(v->icfg>>22);
+    if (version<71 && !input->stride) input->stride=width;
+    if (!output->stride) output->stride=width;
+    input->bytes=output->bytes=0;
+    if (!width || !height || width>16384 || height>16384) return true;
+    tfu_extent(input,texel,width,height);
+    tfu_extent(output,texel,width,height);
+    return true;
+}
 static int v3d_check(struct gpu_session *s,struct gpud_gpu_call *call,unsigned int *command,struct gpud_gpu_extension **extension)
 {
     int error=handles_valid(s,call->bos,call->bo_count);
@@ -694,7 +749,9 @@ static int v3d_check(struct gpu_session *s,struct gpud_gpu_call *call,unsigned i
         if (call->bo_count || v->v71.pad || !find_bo(s,v->bo_handles[0])) return -EINVAL;
         for (unsigned int i=0;i<4;i++) if (v->bo_handles[i] && !find_bo(s,v->bo_handles[i])) return -ENOENT;
         u32 output=to_v3d_dev(gpu)->ver<71?v->ioa&~63U:v->ioa;
-        if (!gpu_address(s,v->bo_handles,1,output,4,4) || !gpu_address(s,v->bo_handles,4,v->iia,4,4) ||
+        struct tfu_side in={.bytes=4,.alignment=4},out={.bytes=4,.alignment=4};
+        tfu_sides(v,to_v3d_dev(gpu)->ver,&in,&out);
+        if (!gpu_address(s,v->bo_handles,1,output,out.bytes,out.alignment) || !gpu_address(s,v->bo_handles,4,v->iia,in.bytes,in.alignment) ||
             (v->ica && !gpu_address(s,v->bo_handles,4,v->ica,4,4)) || (v->iua && !gpu_address(s,v->bo_handles,4,v->iua,4,4))) return -EINVAL;
         *command=DRM_IOCTL_V3D_SUBMIT_TFU;
         break;
@@ -863,6 +920,12 @@ int gpud_gpu_reclaim(unsigned long long timeout_ns)
     unsigned int published=0;
     if (ops->reclaim) {
         unsigned long long deadline=began+timeout_ns;
+        if (ops->reclaim_reserves) {
+            ops->reclaim_reserves();
+            gpud_gpu_retry_buffers();
+            gpud_memory_budget(&after);
+            if (after.bytes<before.bytes || after.objects<before.objects) return 1;
+        }
         gpud_phase("gpu.reclaim.begin",users,before.bytes);
         while (!jobs_settled(&published)) {
             if (lkpi_darwin_uptime_ns()>=deadline) {
