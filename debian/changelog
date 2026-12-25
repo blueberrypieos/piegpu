@@ -1,3 +1,20 @@
+piegpu (8) blueberry-pie-os; urgency=medium
+
+  * Reuse V3D binner overflow memory once its render job retires. A game
+    that kept the GPU busy could fill the GPU memory limit and lose the
+    device.
+  * Hand overflow memory to the binner only while its job is active.
+  * On the Pi 5, slow down a GPU interrupt line that stays up without a
+    cause. It could take a whole processor core while a client drew, after
+    pie-gpud was killed.
+  * Keep the page table buffer of V3D when the GPU stops. After hours of use
+    the GPU could fail to start again, because no free memory in one piece
+    was left.
+  * Try to start V3D and Mali again for the next program after a start
+    without memory. The GPU stayed off until pie-gpud restarted.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 21:30:00 +0000
+
 piegpu (7) blueberry-pie-os; urgency=medium
 
   * Keep spare heap memory for Mali GPU jobs. Refill it after each fault.

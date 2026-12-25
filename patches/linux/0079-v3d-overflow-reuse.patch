@@ -1,0 +1,212 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Reuse binner overflow memory once its render job retires
+ A retired render job moves its overflow buffers to a device list. The
+ next binner that runs out of memory takes a buffer from that list. The
+ buffers keep their GPU mapping. Trimming waits for the core interrupt
+ handler to drop its last job reference before releasing the buffers.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-22
+
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2015-2018 Broadcom */
+ /* Modified 2026-11-28: Preserve imported scatterlist ownership and map CPU-job buffers (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Bracket imported CPU mappings per job (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Keep retired binner overflow memory for later jobs (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: V3D GEM BO management support
+@@ -18,6 +19,7 @@
+  */
+ 
+ #include <linux/dma-buf.h>
++#include <linux/interrupt.h>
+ #include <linux/vmalloc.h>
+ 
+ #include "v3d_drv.h"
+@@ -172,6 +174,50 @@
+ 	return ERR_PTR(ret);
+ }
+ 
++struct v3d_bo *v3d_overflow_get(struct v3d_dev *v3d)
++{
++	struct v3d_bo *bo;
++	unsigned long flags;
++
++	spin_lock_irqsave(&v3d->overflow_lock, flags);
++	bo = list_first_entry_or_null(&v3d->overflow_list, struct v3d_bo, unref_head);
++	if (bo)
++		list_del_init(&bo->unref_head);
++	spin_unlock_irqrestore(&v3d->overflow_lock, flags);
++
++	return bo;
++}
++
++void v3d_overflow_retire(struct v3d_dev *v3d, struct list_head *bos)
++{
++	unsigned long flags;
++
++	if (list_empty(bos))
++		return;
++
++	spin_lock_irqsave(&v3d->overflow_lock, flags);
++	list_splice_init(bos, &v3d->overflow_list);
++	spin_unlock_irqrestore(&v3d->overflow_lock, flags);
++}
++
++bool v3d_overflow_trim(struct v3d_dev *v3d, unsigned int limit)
++{
++	struct v3d_bo *bo;
++	unsigned long flags;
++	bool more;
++
++	synchronize_irq(v3d->irq[V3D_CORE_IRQ]);
++	flush_work(&v3d->overflow_mem_work);
++	while (limit-- && (bo = v3d_overflow_get(v3d)))
++		drm_gem_object_put(&bo->base.base);
++
++	spin_lock_irqsave(&v3d->overflow_lock, flags);
++	more = !list_empty(&v3d->overflow_list);
++	spin_unlock_irqrestore(&v3d->overflow_lock, flags);
++
++	return more;
++}
++
+ struct drm_gem_object *
+ v3d_prime_import_sg_table(struct drm_device *dev,
+ 			  struct dma_buf_attachment *attach,
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -13,6 +13,7 @@
+ /* Modified 2026-11-27: Track MMU collection without releasing the active clock (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Track the submission and preceding stage fences (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Keep retired binner overflow memory for later jobs (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -181,6 +182,8 @@
+ 	struct vfsmount *gemfs;
+ 
+ 	struct work_struct overflow_mem_work;
++	spinlock_t overflow_lock;
++	struct list_head overflow_list;
+ 
+ 	struct v3d_queue_state queue[V3D_MAX_QUEUES];
+ 
+@@ -585,6 +588,9 @@
+ 			     size_t size);
+ int v3d_get_bo_vaddr(struct v3d_bo *bo);
+ void v3d_put_bo_vaddr(struct v3d_bo *bo);
++struct v3d_bo *v3d_overflow_get(struct v3d_dev *v3d);
++void v3d_overflow_retire(struct v3d_dev *v3d, struct list_head *bos);
++bool v3d_overflow_trim(struct v3d_dev *v3d, unsigned int limit);
+ int v3d_create_bo_ioctl(struct drm_device *dev, void *data,
+ 			struct drm_file *file_priv);
+ int v3d_mmap_bo_ioctl(struct drm_device *dev, void *data,
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -8,6 +8,7 @@
+ /* Modified 2026-11-26: Stop failed SMS reset and trace MMU and resume phases (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Return checked teardown errors and retain MMU address values (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-07: Stop reset restoration after a failed power transition (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Release the kept binner overflow memory at teardown (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -329,6 +330,8 @@
+ 	}
+ 
+ 	spin_lock_init(&v3d->mm_lock);
++	spin_lock_init(&v3d->overflow_lock);
++	INIT_LIST_HEAD(&v3d->overflow_list);
+ 	spin_lock_init(&v3d->perfmon_state.lock);
+ 	ret = drmm_mutex_init(dev, &v3d->bo_lock);
+ 	if (ret)
+@@ -385,6 +388,7 @@
+ 	enum v3d_queue q;
+ 
+ 	v3d_sched_fini(v3d);
++	v3d_overflow_trim(v3d, UINT_MAX);
+ 	v3d_gemfs_fini(v3d);
+ 
+ 
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -4,6 +4,7 @@
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Pin armed GPU jobs across completion and reject incomplete publication (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Hand overflow memory to the binner while its job is active (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Reuse kept binner overflow memory (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -46,18 +47,18 @@
+ {
+ 	struct v3d_dev *v3d =
+ 		container_of(work, struct v3d_dev, overflow_mem_work);
+-	struct drm_device *dev = &v3d->drm;
+-	struct v3d_bo *bo = v3d_bo_create(dev, NULL /* XXX: GMP */, 256 * 1024);
++	struct v3d_bo *bo = v3d_overflow_get(v3d);
+ 	struct v3d_queue_state *queue = &v3d->queue[V3D_BIN];
+ 	struct v3d_bin_job *bin_job;
+-	struct drm_gem_object *obj;
+ 	unsigned long irqflags;
++	LIST_HEAD(unused);
+ 
++	if (!bo)
++		bo = v3d_bo_create(&v3d->drm, NULL /* XXX: GMP */, 256 * 1024);
+ 	if (IS_ERR(bo)) {
+ 		DRM_ERROR("Couldn't allocate binner overflow mem\n");
+ 		return;
+ 	}
+-	obj = &bo->base.base;
+ 
+ 	/* We lost a race, and our work task came in after the bin job
+ 	 * completed and exited.  This can happen because the HW
+@@ -71,14 +72,15 @@
+ 	spin_lock_irqsave(&queue->queue_lock, irqflags);
+ 	bin_job = (struct v3d_bin_job *)queue->active_job;
+ 	if (bin_job) {
+-		drm_gem_object_get(obj);
+ 		list_add_tail(&bo->unref_head, &bin_job->render->unref_list);
+ 		V3D_CORE_WRITE(0, V3D_PTB_BPOA, bo->node.start << V3D_MMU_PAGE_SHIFT);
+-		V3D_CORE_WRITE(0, V3D_PTB_BPOS, obj->size);
++		V3D_CORE_WRITE(0, V3D_PTB_BPOS, bo->base.base.size);
++	} else {
++		list_add(&bo->unref_head, &unused);
+ 	}
+ 	spin_unlock_irqrestore(&queue->queue_lock, irqflags);
+ 
+-	drm_gem_object_put(obj);
++	v3d_overflow_retire(v3d, &unused);
+ }
+ 
+ static void
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-11-28: Keep each file's private data until its last job is freed (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Hold the submission and preceding stage fences until job retirement (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Keep the binner overflow memory of a retired render job for later jobs (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/overflow.h>
+ 
+@@ -123,11 +124,8 @@
+ {
+ 	struct v3d_render_job *job = container_of(ref, struct v3d_render_job,
+ 						  base.refcount);
+-	struct v3d_bo *bo, *save;
+ 
+-	list_for_each_entry_safe(bo, save, &job->unref_list, unref_head) {
+-		drm_gem_object_put(&bo->base.base);
+-	}
++	v3d_overflow_retire(job->base.v3d, &job->unref_list);
+ 
+ 	v3d_job_free(ref);
+ }

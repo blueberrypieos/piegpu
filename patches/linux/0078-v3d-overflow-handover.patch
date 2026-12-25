@@ -1,0 +1,49 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Hand binner overflow memory over while its job is active
+ Write the overflow address and size under the queue lock that guards the
+ active bin job. The buffer then belongs to the job whose binner uses it.
+ The buffer's page table entries are flushed when it is created.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-22
+
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Ignore interrupts while V3D is not powered (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-28: Check what processes pass to the submit and performance-monitor ioctls (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-27: Pin armed GPU jobs across completion and reject incomplete publication (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-22: Hand overflow memory to the binner while its job is active (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -69,22 +70,14 @@
+ 	 */
+ 	spin_lock_irqsave(&queue->queue_lock, irqflags);
+ 	bin_job = (struct v3d_bin_job *)queue->active_job;
+-
+-	if (!bin_job) {
+-		spin_unlock_irqrestore(&queue->queue_lock, irqflags);
+-		goto out;
++	if (bin_job) {
++		drm_gem_object_get(obj);
++		list_add_tail(&bo->unref_head, &bin_job->render->unref_list);
++		V3D_CORE_WRITE(0, V3D_PTB_BPOA, bo->node.start << V3D_MMU_PAGE_SHIFT);
++		V3D_CORE_WRITE(0, V3D_PTB_BPOS, obj->size);
+ 	}
+-
+-	drm_gem_object_get(obj);
+-	list_add_tail(&bo->unref_head, &bin_job->render->unref_list);
+ 	spin_unlock_irqrestore(&queue->queue_lock, irqflags);
+ 
+-	v3d_mmu_flush_all(v3d);
+-
+-	V3D_CORE_WRITE(0, V3D_PTB_BPOA, bo->node.start << V3D_MMU_PAGE_SHIFT);
+-	V3D_CORE_WRITE(0, V3D_PTB_BPOS, obj->size);
+-
+-out:
+ 	drm_gem_object_put(obj);
+ }
+ 

@@ -92,6 +92,11 @@ kept-powered V3D collection frees all retired backing in one pause. The first
 GPU collection pressure in a minute is logged in full. Later ones are counted
 in one line at the first collection after the minute ends.
 
+A V3D binner that runs out of tile memory gets overflow buffers of 256 KiB.
+They belong to its render job. When that job retires, they serve the next
+binner that runs out. They count towards the shared object and byte counts
+until an idle collection releases them or the GPU stops.
+
 ## Driver commands
 
 These commands run the self-tests. Every piegpu bundle offers selftest-lkpi

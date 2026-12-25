@@ -25,6 +25,9 @@ struct lkpi_dma_alloc {
 static LIST_HEAD(lkpi_dma_allocs);
 static DEFINE_SPINLOCK(lkpi_dma_lock);
 
+#define LKPI_DMA_KEEP_SIZE (4UL << 20)
+static struct lkpi_dma_alloc *lkpi_dma_kept;
+
 static struct lkpi_dma_alloc *
 dma_find(const void *cpu_addr)
 {
@@ -93,15 +96,75 @@ lkpi_dma_release(struct lkpi_dma_alloc *a)
 		lkpi_darwin_dma_free(a->md);
 }
 
+static bool
+lkpi_dma_keeps(struct device *dev, size_t size)
+{
+	return size == LKPI_DMA_KEEP_SIZE && dma_service(dev) && dev->of_node &&
+	    (of_device_is_compatible(dev->of_node, "brcm,2711-v3d") ||
+	    of_device_is_compatible(dev->of_node, "brcm,2712-v3d"));
+}
+
+static struct lkpi_dma_alloc *
+lkpi_dma_take_kept(struct device *dev, size_t size)
+{
+	struct lkpi_dma_alloc *a = NULL;
+	if (!lkpi_dma_keeps(dev, size))
+		return NULL;
+	spin_lock(&lkpi_dma_lock);
+	if (lkpi_dma_kept && lkpi_dma_kept->size == size) {
+		a = lkpi_dma_kept;
+		lkpi_dma_kept = NULL;
+	}
+	spin_unlock(&lkpi_dma_lock);
+	if (a) {
+		memset(a->range.va, 0, size);
+		wmb();
+	}
+	return a;
+}
+
+static bool
+lkpi_dma_keep(struct device *dev, struct lkpi_dma_alloc *a)
+{
+	bool kept = false;
+	if (!lkpi_dma_keeps(dev, a->size))
+		return false;
+	spin_lock(&lkpi_dma_lock);
+	if (!lkpi_dma_kept) {
+		lkpi_dma_kept = a;
+		kept = true;
+	}
+	spin_unlock(&lkpi_dma_lock);
+	return kept;
+}
+
+void
+lkpi_dma_drop_kept(void)
+{
+	spin_lock(&lkpi_dma_lock);
+	struct lkpi_dma_alloc *a = lkpi_dma_kept;
+	lkpi_dma_kept = NULL;
+	spin_unlock(&lkpi_dma_lock);
+	if (a) {
+		lkpi_dma_release(a);
+		kfree(a);
+	}
+}
+
 void *
 dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag, unsigned long attrs)
 {
 	size = LKPI_USER_PAGE_ALIGN(size);
 	unsigned long npages = size >> PAGE_SHIFT;
-	struct lkpi_dma_alloc *a = kzalloc(sizeof(*a) + npages * sizeof(struct page), GFP_KERNEL);
+	void *va;
+	struct lkpi_dma_alloc *a = lkpi_dma_take_kept(dev, size);
+	if (a) {
+		va = a->range.va;
+		goto have_memory;
+	}
+	a = kzalloc(sizeof(*a) + npages * sizeof(struct page), GFP_KERNEL);
 	if (a == NULL)
 		return NULL;
-	void *va;
 
 	if (dma_service(dev)) {
 		u64 mask = dev->coherent_dma_mask ? dev->coherent_dma_mask : ~0ULL;
@@ -133,6 +196,7 @@ dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t f
 	a->range.pages = (struct page *)(a + 1);
 	a->range.md = a->md;
 	a->range.uncached = a->wc;
+have_memory:
 	for (unsigned long i = 0; i < npages; i++) {
 		struct page *pg = &a->range.pages[i];
 		pg->lkpi_va = (char *)va + (i << PAGE_SHIFT);
@@ -178,6 +242,8 @@ dma_free_attrs(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_h
 	list_del(&a->entry);
 	spin_unlock(&lkpi_dma_lock);
 	lkpi_page_range_del(&a->range);
+	if (lkpi_dma_keep(dev, a))
+		return;
 	lkpi_dma_release(a);
 	kfree(a);
 }

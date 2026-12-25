@@ -749,6 +749,7 @@ static int platform_probe(struct platform_driver *drv, struct platform_device *p
 			p->deferred = true;
 		else if (error != -ENODEV)
 			pr_err("%s: probe of %s failed: %d\n", drv->driver.name, pdev->name, error);
+		drv->lkpi_probe_error = error == -EPROBE_DEFER ? 0 : error;
 		devres_release_all(&pdev->dev);
 		lkpi_pm_runtime_reinit(&pdev->dev);
 		pdev->dev.driver = NULL;
@@ -756,7 +757,21 @@ static int platform_probe(struct platform_driver *drv, struct platform_device *p
 		return error;
 	}
 	p->deferred = false;
+	drv->lkpi_probe_error = 0;
 	return 0;
+}
+
+int
+lkpi_platform_probe_error(const char *driver)
+{
+	struct platform_driver *drv;
+	int error = 0;
+	mutex_lock(&lkpi_platform_lock);
+	list_for_each_entry(drv, &lkpi_platform_drivers, lkpi_entry)
+		if (drv->driver.name && !strcmp(drv->driver.name, driver))
+			error = drv->lkpi_probe_error;
+	mutex_unlock(&lkpi_platform_lock);
+	return error;
 }
 
 static int
@@ -824,6 +839,7 @@ __platform_driver_register(struct platform_driver *drv, struct module *owner)
 {
 	struct lkpi_pdev *p;
 	drv->driver.bus = &platform_bus_type;
+	drv->lkpi_probe_error = 0;
 	probe_lock();
 	mutex_lock(&lkpi_platform_lock);
 	list_add_tail(&drv->lkpi_entry, &lkpi_platform_drivers);

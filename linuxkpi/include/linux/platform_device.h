@@ -34,6 +34,7 @@ struct platform_driver {
 	bool prevent_deferred_probe;
 	bool driver_managed_dma;
 	struct list_head lkpi_entry;
+	int lkpi_probe_error;
 };
 #define to_platform_driver(drv) container_of((drv), struct platform_driver, driver)
 int __platform_driver_register(struct platform_driver *drv, struct module *owner);
@@ -49,6 +50,7 @@ void platform_unregister_drivers(struct platform_driver * const *drivers, unsign
 struct device *platform_find_device_by_driver(struct device *start, const struct device_driver *drv);
 
 int lkpi_of_platform_populate(void);
+int lkpi_platform_probe_error(const char *driver);
 void lkpi_of_platform_depopulate(void);
 
 int lkpi_irq_for(void *service, int source);

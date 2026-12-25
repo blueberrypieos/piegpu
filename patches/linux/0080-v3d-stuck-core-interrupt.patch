@@ -1,0 +1,153 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-or-later
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Slow down a V3D core interrupt line that stays up without a cause
+ On V3D 7.1 the core line can stay up while the core and hub status
+ registers are 0 and all their causes are masked. It then fires again
+ after each acknowledgement. After 64 such interrupts in a row, sleep
+ about 500 us before the next one. A job interrupt on such a line is
+ handled after the sleep, usually within 1 ms and later when the system
+ is busy. With a single line for both, the hub is asked first. The
+ handler does not sleep while the driver waits for it to finish.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-24
+
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-11-28: Preserve imported scatterlist ownership and map CPU-job buffers (GPL-2.0 section 2(a)). */
+ /* Modified 2026-11-26: Bracket imported CPU mappings per job (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Keep retired binner overflow memory for later jobs (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-24: Wait for the core interrupt handler through one helper (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: V3D GEM BO management support
+@@ -206,7 +207,7 @@ bool v3d_overflow_trim(struct v3d_dev *v3d, unsigned int limit)
+ 	unsigned long flags;
+ 	bool more;
+ 
+-	synchronize_irq(v3d->irq[V3D_CORE_IRQ]);
++	v3d_irq_sync(v3d, V3D_CORE_IRQ);
+ 	flush_work(&v3d->overflow_mem_work);
+ 	while (limit-- && (bo = v3d_overflow_get(v3d)))
+ 		drm_gem_object_put(&bo->base.base);
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -14,6 +14,7 @@
+ /* Modified 2026-11-27: Cancel queued session jobs before releasing timeline waits (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Track the submission and preceding stage fences (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Keep retired binner overflow memory for later jobs (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Count core interrupts without a cause (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
+@@ -236,6 +237,9 @@ struct v3d_dev {
+ 	bool powered;
+ 	bool collecting;
+ 	struct mutex power_lock;
++
++	unsigned int empty_core_irqs;
++	atomic_t core_irq_waiters;
+ };
+ 
+ static inline struct v3d_dev *
+@@ -645,6 +649,7 @@ extern bool debug_mmu;
+ int v3d_irq_init(struct v3d_dev *v3d);
+ void v3d_irq_enable(struct v3d_dev *v3d);
+ void v3d_irq_disable(struct v3d_dev *v3d);
++void v3d_irq_sync(struct v3d_dev *v3d, enum v3d_irq irq);
+ void v3d_irq_reset(struct v3d_dev *v3d);
+ 
+ /* v3d_mmu.c */
+--- a/drivers/gpu/drm/v3d/v3d_irq.c
++++ b/drivers/gpu/drm/v3d/v3d_irq.c
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-27: Pin armed GPU jobs across completion and reject incomplete publication (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Hand overflow memory to the binner while its job is active (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Reuse kept binner overflow memory (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Slow down a core interrupt line that stays up without a cause (GPL-2.0 section 2(a)). */
+ 
+ /**
+  * DOC: Interrupt management for the V3D engine
+@@ -18,6 +19,7 @@
+  * current job can make progress.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/platform_device.h>
+ #include <linux/sched/clock.h>
+ 
+@@ -116,6 +118,25 @@ v3d_irq_signal_fence(struct v3d_dev *v3d, enum v3d_queue q,
+     v3d_job_put(job);
+ }
+ 
++#define V3D_EMPTY_IRQ_LIMIT 64
++#define V3D_EMPTY_IRQ_WAIT_US 500
++
++static irqreturn_t
++v3d_irq_empty(struct v3d_dev *v3d)
++{
++	if (v3d->ver < V3D_GEN_71)
++		return IRQ_NONE;
++	if (v3d->empty_core_irqs < V3D_EMPTY_IRQ_LIMIT) {
++		if (++v3d->empty_core_irqs == V3D_EMPTY_IRQ_LIMIT)
++			dev_warn(v3d->drm.dev, "core interrupt line stays up without a cause; checked about every %u us\n",
++				 V3D_EMPTY_IRQ_WAIT_US);
++		return IRQ_NONE;
++	}
++	if (!atomic_read(&v3d->core_irq_waiters))
++		usleep_range(V3D_EMPTY_IRQ_WAIT_US, V3D_EMPTY_IRQ_WAIT_US);
++	return IRQ_NONE;
++}
++
+ static irqreturn_t
+ v3d_irq(int irq, void *arg)
+ {
+@@ -125,7 +146,7 @@ v3d_irq(int irq, void *arg)
+ 
+ 
+ 	if (!READ_ONCE(v3d->powered))
+-		return IRQ_NONE;
++		return v3d_irq_empty(v3d);
+ 
+ 	intsts = V3D_CORE_READ(0, V3D_CTL_INT_STS);
+ 
+@@ -167,7 +188,12 @@ v3d_irq(int irq, void *arg)
+ 	 * didn't see the common one then check hub for MMU IRQs.
+ 	 */
+ 	if (v3d->single_irq_line && status == IRQ_NONE)
+-		return v3d_hub_irq(irq, arg);
++		status = v3d_hub_irq(irq, arg);
++
++	if (!intsts && status == IRQ_NONE)
++		return v3d_irq_empty(v3d);
++	if (v3d->empty_core_irqs < V3D_EMPTY_IRQ_LIMIT)
++		v3d->empty_core_irqs = 0;
+ 
+ 	return status;
+ }
+@@ -346,6 +372,14 @@ v3d_irq_enable(struct v3d_dev *v3d)
+ 	V3D_WRITE(V3D_HUB_INT_MSK_CLR, V3D_HUB_IRQS(v3d->ver));
+ }
+ 
++void
++v3d_irq_sync(struct v3d_dev *v3d, enum v3d_irq irq)
++{
++	atomic_inc(&v3d->core_irq_waiters);
++	synchronize_irq(v3d->irq[irq]);
++	atomic_dec(&v3d->core_irq_waiters);
++}
++
+ void
+ v3d_irq_disable(struct v3d_dev *v3d)
+ {
+@@ -359,7 +393,7 @@ v3d_irq_disable(struct v3d_dev *v3d)
+ 	/* Finish any interrupt handler still in flight. */
+ 	for (int i = 0; i < V3D_MAX_IRQS; i++) {
+ 		if (v3d->irq[i])
+-			synchronize_irq(v3d->irq[i]);
++			v3d_irq_sync(v3d, i);
+ 	}
+ 
+ 	/* Clear any pending interrupts we might have left. */

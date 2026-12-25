@@ -68,6 +68,7 @@ struct piegpu_v3d_hooks {
     int (*collect_pause)(struct v3d_dev *v3d);
     int (*collect_resume)(struct v3d_dev *v3d);
     int (*power_quiesce)(struct v3d_dev *v3d);
+    bool (*overflow_trim)(struct v3d_dev *v3d,unsigned int limit);
 };
 extern const struct piegpu_v3d_hooks piegpu_v3d_hooks;
 void piegpu_gpu_use_v3d(const struct piegpu_v3d_hooks *hooks);

@@ -58,6 +58,7 @@ void *lkpi_gpu_bind(int (*register_driver)(void), const char *driver, int *regis
     if (*registered) *error = lkpi_of_platform_populate();
     if (!*error) minor = find_minor(NULL, driver, DRM_MINOR_RENDER);
     if (minor) lkpi_irq_gpu_owned(minor->dev->dev);
+    else if (!*error) *error = lkpi_platform_probe_error(driver);
     mutex_unlock(&minors_lock);
     return minor;
 }

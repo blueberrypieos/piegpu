@@ -360,6 +360,9 @@ Files-Included:
  patches/linux/0075-v3d-submission-errors.patch
  patches/linux/0076-panfrost-table-cleaning.patch
  patches/linux/0077-panfrost-heap-fault-time.patch
+ patches/linux/0078-v3d-overflow-handover.patch
+ patches/linux/0079-v3d-overflow-reuse.patch
+ patches/linux/0080-v3d-stuck-core-interrupt.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -1079,6 +1082,7 @@ License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0037-v3d-unbind-clock.patch
  patches/linux/0041-v3d-verified-cache-drain.patch
+ patches/linux/0078-v3d-overflow-handover.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2014-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
@@ -1101,6 +1105,14 @@ License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0036-v3d-cpu-surface-access.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0079-v3d-overflow-reuse.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2014-2018 Broadcom / 2023 Raspberry Pi
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0080-v3d-stuck-core-interrupt.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2014-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0075-v3d-submission-errors.patch

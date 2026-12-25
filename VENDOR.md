@@ -96,3 +96,6 @@ The PRIME patch passes explicit flags. The V3D target patch bounds native DMA.
 - `0075-v3d-submission-errors.patch`
 - `0076-panfrost-table-cleaning.patch`
 - `0077-panfrost-heap-fault-time.patch`
+- `0078-v3d-overflow-handover.patch`
+- `0079-v3d-overflow-reuse.patch`
+- `0080-v3d-stuck-core-interrupt.patch`

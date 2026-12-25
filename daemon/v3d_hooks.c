@@ -15,4 +15,5 @@ const struct piegpu_v3d_hooks piegpu_v3d_hooks = {
     .collect_pause = v3d_collect_pause,
     .collect_resume = v3d_collect_resume,
     .power_quiesce = v3d_power_quiesce,
+    .overflow_trim = v3d_overflow_trim,
 };

@@ -135,6 +135,7 @@ void piegpu_gpu_use(const struct gpud_gpu_driver_ops *ops)
 unsigned int gpud_gpu_session_count(void) { return users; }
 int lkpi_rpi_pm_init(void);
 void lkpi_rpi_pm_fini(void);
+void lkpi_dma_drop_kept(void);
 int lkpi_module_init_drm_sched_fence_slab_init(void);
 void lkpi_module_exit_drm_sched_fence_slab_fini(void);
 static void gpu_activity(void)
@@ -168,7 +169,7 @@ static int gpu_power_on(void)
 {
     int error;
     if (retained_power) {
-        gpud_gpu_mmu_active();
+        if (gpu) gpud_gpu_mmu_active();
         return lkpi_darwin_v3d_power(GPUD_POWER_RELEASE,NULL);
     } else {
         unsigned int state=GPUD_GPU_POWER_UNKNOWN;
@@ -269,6 +270,7 @@ static int stop_gpu(int force_off)
     if (access_error) gpud_gpu_retirement_fail(access_error);
     if (!error) error=access_error ?: gpud_gpu_retirement_error();
     gpud_phase("gpu.stop.power.end", stage, error);
+    if (!error && final_stop) lkpi_dma_drop_kept();
     if (!error && needs_power) {
         gpud_phase("gpu.stop.backing.begin", 0, 0);
         gpud_gpu_retire_buffers();
@@ -444,6 +446,10 @@ int gpud_gpu_open(unsigned int client_class,struct gpud_gpu_account *account,voi
     if (error && !gpud_gpu_device_error() && !gpud_gpu_retirement_error() && (busy || error==-EINPROGRESS)) {
         pr_info("GPU start met a suspend result=%d, retry on next open\n",error);
         return -EBUSY;
+    }
+    if (error==-ENOMEM && !gpud_gpu_device_error() && !gpud_gpu_retirement_error()) {
+        pr_err("GPU start found no memory, retry on next open\n");
+        return error;
     }
     if (error) gpud_gpu_state_set(GPUD_GPU_FAILED,error);
     else gpud_gpu_state_set(GPUD_GPU_RUNNING,0);
@@ -1290,7 +1296,7 @@ static int gpu_collect_retained(void)
     if (!due && !force) return 0;
     v3d_hooks->sched_drain(to_v3d_dev(gpu));
     flush_gpu_work();
-    reclaim_scan=0;
+    reclaim_scan=v3d_hooks->overflow_trim(to_v3d_dev(gpu),gpu_collect_chunks()*gpud_gpu_release_chunk());
     int error=gpud_gpu_retirement_error();
     if (error) { broken=error; gpud_gpu_state_set(GPUD_GPU_FAILED,error); return error; }
     if (!gpud_gpu_retirement_pending()) { gpu_activity(); return 0; }
@@ -1354,7 +1360,7 @@ static int v3d_collect(void)
     if (gpu && (reclaim_scan || pending || !suspended)) {
         v3d_hooks->sched_drain(to_v3d_dev(gpu));
         flush_gpu_work();
-        reclaim_scan=0;
+        reclaim_scan=v3d_hooks->overflow_trim(to_v3d_dev(gpu),UINT_MAX);
         int pending_error=gpud_gpu_retirement_error();
         if (pending_error) { broken=pending_error; return pending_error; }
         pending=gpud_gpu_retirement_pending();
@@ -1435,7 +1441,7 @@ static int v3d_closed(int error)
 {
     int retained=gpud_v3d_stay_powered();
     if (retained) reclaim_scan=1;
-    else { flush_gpu_work(); reclaim_scan=0; }
+    else { flush_gpu_work(); reclaim_scan=gpu && v3d_hooks->overflow_trim(to_v3d_dev(gpu),0); }
     if (!error) error=gpud_gpu_retirement_error();
     if (!users) {
         if (retained && !error && !broken) {

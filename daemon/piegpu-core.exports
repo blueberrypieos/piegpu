@@ -295,6 +295,7 @@ _drmm_kmalloc
 _drmm_mode_config_init
 _enable_irq
 _finish_wait
+_flush_work
 _flush_workqueue
 _get_device
 _gpud_connector_fallback_mode
