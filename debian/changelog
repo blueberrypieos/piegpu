@@ -1,3 +1,18 @@
+piegpu (9) blueberry-pie-os; urgency=medium
+
+  * Show more formats on the display planes of the Raspberry Pis: XBGR8888,
+    ABGR8888, 10-bit RGB, NV12, NV16 and YUV420. The Raspberry Pi 5 also
+    shows P010. This needs piegfx 6. With an earlier version the planes list
+    the same formats as before.
+  * Use the matrix and range that the client gives for a Y'CbCr buffer.
+  * Free the display memory of an ended full-screen program while another
+    program draws, at the next moment without an unfinished GPU job. The next
+    full-screen program found no room for its buffers and was drawn by the
+    desktop.
+  * Set driver ABI minor 2, and require piedisplay 8.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 24 Dec 2026 09:01:13 +0000
+
 piegpu (8) blueberry-pie-os; urgency=medium
 
   * Reuse V3D binner overflow memory once its render job retires. A game

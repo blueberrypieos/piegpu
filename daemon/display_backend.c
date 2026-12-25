@@ -31,6 +31,7 @@
 #include "drm_crtc_internal.h"
 #include "vc4/vc4_drv.h"
 #include "gpud.h"
+#include "gpud_abi_compat.h"
 #include "gpud_console_budget.h"
 #include "gpud_display_modes.h"
 #include "gpud_display_backend.h"
@@ -181,10 +182,15 @@ static void surface_free(struct drm_gem_object *object)
 }
 static const struct drm_gem_object_funcs surface_funcs = { .free = surface_free };
 static const struct drm_framebuffer_funcs fb_funcs = { .destroy = drm_gem_fb_destroy, .create_handle = drm_gem_fb_create_handle };
-static int framebuffer_for_surface(const struct gpud_surface *source,bool owned,struct drm_framebuffer **result)
+static int framebuffer_for_surface(const struct gpud_surface *source,const struct gpud_surface_layout *layout,bool owned,struct drm_framebuffer **result)
 {
     struct gpud_surface info=*source;
     int error;
+    const struct drm_format_info *format = drm_format_info(info.format);
+    if (!format || format->num_planes != layout->plane_count) {
+        if (owned) gpud_platform_memory_free(info.handle);
+        return -EINVAL;
+    }
     struct surface_gem *gem = kzalloc(sizeof(*gem), GFP_KERNEL);
     struct drm_framebuffer *fb = kzalloc(sizeof(*fb), GFP_KERNEL);
     if (!gem || !fb) {
@@ -195,11 +201,20 @@ static int framebuffer_for_surface(const struct gpud_surface *source,bool owned,
     gem->dma.dma_addr = info.bus;
     gem->import = owned ? info.handle : NULL;
     struct drm_mode_fb_cmd2 command = { .width = info.width, .height = info.height,
-        .pixel_format = info.format, .pitches = {info.pitch} };
-    drm_helper_mode_fill_fb_struct(device(), fb, drm_format_info(info.format), &command);
-    fb->obj[0] = &gem->dma.base;
+        .pixel_format = info.format, .flags = DRM_MODE_FB_MODIFIERS };
+    for (unsigned int i=0;i<format->num_planes;i++) {
+        command.offsets[i] = layout->offsets[i];
+        command.pitches[i] = layout->pitches[i];
+        command.modifier[i] = layout->modifier;
+        if (i) drm_gem_object_get(&gem->dma.base);
+        fb->obj[i] = &gem->dma.base;
+    }
+    drm_helper_mode_fill_fb_struct(device(), fb, format, &command);
     error = drm_framebuffer_init(device(), fb, &fb_funcs);
-    if (error) { drm_gem_object_put(&gem->dma.base); kfree(fb); return error; }
+    if (error) {
+        for (unsigned int i=0;i<format->num_planes;i++) drm_gem_object_put(&gem->dma.base);
+        kfree(fb); return error;
+    }
     *result=fb; return 0;
 }
 static bool vc4_prepared_hud(struct display_route *);
@@ -450,6 +465,33 @@ static int bind_planes(void)
     binding_count = count; binding_generation=generation;
     return 0;
 }
+static const u32 plane_formats[] = {
+    DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_RGB565,
+    DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010,
+    DRM_FORMAT_NV12, DRM_FORMAT_NV16, DRM_FORMAT_YUV420, DRM_FORMAT_P010,
+};
+_Static_assert(ARRAY_SIZE(plane_formats) <= GPUD_DISPLAY_MAX_FORMATS, "plane format list");
+static bool format_always_listed(u32 format)
+{ return format==DRM_FORMAT_XRGB8888 || format==DRM_FORMAT_ARGB8888 || format==DRM_FORMAT_RGB565; }
+static void list_formats(const struct drm_plane *plane, bool hud, struct gpud_display_plane *out)
+{
+    bool all=piegpu_plane_formats();
+    for (unsigned int i=0;i<ARRAY_SIZE(plane_formats);i++) {
+        if (hud && plane_formats[i]!=DRM_FORMAT_ARGB8888) continue;
+        if (!all && !format_always_listed(plane_formats[i])) continue;
+        for (unsigned int f=0;f<plane->format_count;f++) if (plane->format_types[f]==plane_formats[i]) {
+            out->formats[out->format_count++]=(struct gpud_display_format){.fourcc=plane_formats[i],.modifier=DRM_FORMAT_MOD_LINEAR};
+            break;
+        }
+    }
+}
+static void set_colour(struct drm_plane_state *ps, u32 flags)
+{
+    u32 matrix=flags&GPUD_DISPLAY_STATE_MATRIX_MASK;
+    ps->color_encoding=matrix==GPUD_DISPLAY_STATE_MATRIX_BT601?DRM_COLOR_YCBCR_BT601:
+        matrix==GPUD_DISPLAY_STATE_MATRIX_BT2020?DRM_COLOR_YCBCR_BT2020:DRM_COLOR_YCBCR_BT709;
+    ps->color_range=flags&GPUD_DISPLAY_STATE_RANGE_FULL?DRM_COLOR_YCBCR_FULL_RANGE:DRM_COLOR_YCBCR_LIMITED_RANGE;
+}
 int gpud_vc4_display_planes(unsigned int first, struct gpud_display_plane *planes, unsigned int *count)
 {
     *count = 0;
@@ -468,9 +510,7 @@ int gpud_vc4_display_planes(unsigned int first, struct gpud_display_plane *plane
             .max_width=device()->mode_config.max_width,.max_height=device()->mode_config.max_height,.zpos=j,
             .min_scale=8192,.max_scale=524288,.min_alpha=plane->alpha_property?0:65535,.max_alpha=65535};
         planes[index].possible_outputs[0]=bindings[i].id;
-        for (unsigned int f=0;f<plane->format_count && planes[index].format_count<GPUD_DISPLAY_MAX_FORMATS;f++)
-            if (plane->format_types[f]==DRM_FORMAT_XRGB8888 || plane->format_types[f]==DRM_FORMAT_ARGB8888 || plane->format_types[f]==DRM_FORMAT_RGB565)
-                planes[index].formats[planes[index].format_count++].fourcc=plane->format_types[f];
+        list_formats(plane, j==2, &planes[index]);
         snprintf(planes[index].name, sizeof(planes[index].name), "vc4-%s", j == 0 ? "primary" : j == 1 ? "overlay" : "HUD");
     }
     return first>*count?-EINVAL:0;
@@ -576,6 +616,7 @@ static int vc4_check_state(const struct gpud_display_state *request,void **resul
     if (!route && route_count==GPUD_DISPLAY_MAX_OUTPUTS) return -ENOSPC;
     if (request->count>GPUD_DISPLAY_MAX_PLANES) return -EINVAL;
     struct gpud_surface info[GPUD_DISPLAY_MAX_PLANES];
+    struct gpud_surface_layout layout[GPUD_DISPLAY_MAX_PLANES];
     for (unsigned int i=0;i<request->count;i++) {
         const struct gpud_display_plane_state *p=&request->planes[i];
         struct drm_plane *plane=NULL;
@@ -586,6 +627,7 @@ static int vc4_check_state(const struct gpud_display_state *request,void **resul
         info[i]=request->surfaces[i];
         if (p->src_x>info[i].width || p->src_w>info[i].width-p->src_x || p->src_y>info[i].height ||
             p->src_h>info[i].height-p->src_y) return -EINVAL;
+        error=lkpi_errno_from_bsd(gpud_surface_layout(request->ports[i],&layout[i])); if (error) return error;
     }
     error=open_file(); if (error) return error;
     struct drm_device *dev=device();
@@ -632,15 +674,16 @@ retry:
         if (role<2) {
             for (unsigned int i=0;i<request->count;i++) if (request->planes[i].plane_id==plane->base.id) {
                 p=&request->planes[i];
-                if (!fbs[i]) { error=framebuffer_for_surface(&info[i],false,&fbs[i]); if (error) goto done; }
+                if (!fbs[i]) { error=framebuffer_for_surface(&info[i],&layout[i],false,&fbs[i]); if (error) goto done; }
                 fb=fbs[i];
             }
         } else if (request->enabled && hud && hud->front<2) {
             unsigned int w=hud->width,h=hud->height;
             for (unsigned int j=0;j<2;j++) if (!hud_fbs[j]) {
-                struct gpud_surface surface;
+                struct gpud_surface surface; struct gpud_surface_layout planes;
+                error=lkpi_errno_from_bsd(gpud_surface_layout(hud->ports[j],&planes)); if (error) goto done;
                 error=lkpi_errno_from_bsd(gpud_surface_pin(hud->ports[j],&surface)); if (error) goto done;
-                error=framebuffer_for_surface(&surface,true,&hud_fbs[j]); if (error) goto done;
+                error=framebuffer_for_surface(&surface,&planes,true,&hud_fbs[j]); if (error) goto done;
             }
             if (!hud_pair_swappable(hud_fbs)) {
                 pr_warn("vc4: HUD output=%u buffers 0x%llx and 0x%llx differ in the upper address word; no HUD on this output\n",
@@ -658,6 +701,7 @@ retry:
         if (p) {
             ps->src_x=p->src_x<<16; ps->src_y=p->src_y<<16; ps->src_w=p->src_w<<16; ps->src_h=p->src_h<<16;
             ps->crtc_x=p->dst_x; ps->crtc_y=p->dst_y; ps->crtc_w=p->dst_w; ps->crtc_h=p->dst_h; ps->alpha=p->alpha;
+            set_colour(ps,p->flags);
         }
         if (binding->mutable_zpos[role]) ps->zpos=role;
     }

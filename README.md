@@ -63,6 +63,13 @@ smaller size limit keeps the full list for the owner. While an output is not
 scanning out, its current mode is the mode the console selected for it.
 The vc4 display stays available with no connected or active output.
 
+The primary and overlay planes show these linear formats: XRGB8888, ARGB8888,
+XBGR8888, ABGR8888, RGB565, the four 2101010 formats, NV12, NV16 and YUV420.
+The Raspberry Pi 5 also shows P010. The matrix and range of a Y'CbCr buffer
+come with each commit. The planes list only XRGB8888, ARGB8888 and RGB565
+when PIEGfx does not report the target flag PlaneFormats. It could not
+release display memory beside the other formats.
+
 `GET_VBLANK` and `PRESENTED` report the refresh of the mode the hardware runs.
 When the HDMI node in the device tree has `wifi-2.4ghz-coexistence` and the
 HDMI line rate would fall in WiFi channel 1, vc4 lowers the pixel clock and the
@@ -91,6 +98,12 @@ When the shared object or byte count passes seven eighths of its limit, a
 kept-powered V3D collection frees all retired backing in one pause. The first
 GPU collection pressure in a minute is logged in full. Later ones are counted
 in one line at the first collection after the minute ends.
+
+A retired image of the display pool is collected after 250 ms, also while
+requests wait. Every collection needs a moment without an unfinished GPU job.
+A program that always has a job in flight delays it. If an image is still
+held after a collection, the next one follows after 250 ms, then 500 ms, and
+so on up to 8 s. It takes up to four batches instead of one.
 
 A V3D binner that runs out of tile memory gets overflow buffers of 256 KiB.
 They belong to its render job. When that job retires, they serve the next
@@ -128,7 +141,7 @@ make PIE_SDKROOT="$SDK" PIETOOLCHAIN="$TOOLCHAIN" DESTDIR="$DESTDIR" install
 ```
 
 The build needs make, patch and Python 3, pietoolchain-host 0.3.3 or later,
-pietoolchain-sdk 0.3.6 or later, piedisplay-dev 1 and piegfx-dev 1. It
+pietoolchain-sdk 0.3.6 or later, piedisplay-dev 8 and piegfx-dev 1. It
 applies the patches to a copy of the vendored sources. The shared library
 takes pie-gpud's calls from the process at run time. It names each of them
 with `-U` at link time, so any other undefined symbol fails the link. Each

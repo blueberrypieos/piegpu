@@ -11,6 +11,8 @@ client. A failed display connection does not prevent GPU startup.
 Discovery enumerates role-local ordinals. Resource replies carry global indices.
 Targets describe the device, role, DMA mask, coherency and retirement readiness.
 Only admitted targets may allocate storage or receive power operations.
+The flag PlaneFormats of the HVS target allows more plane formats than
+XRGB8888, ARGB8888 and RGB565. PIEGfx 6 reports it.
 GetBootMode returns a 168-byte checked display handoff. rkvop requires
 CheckedTiming and validates the DSI port, timing axes, polarity and pixel clock.
 Panel identity is optional. An empty or unknown name does not invalidate timing.

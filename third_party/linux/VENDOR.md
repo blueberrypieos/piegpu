@@ -224,6 +224,9 @@ prepared tree and are not listed in the upstream inventory below.
   client probes.
 - `0073-panfrost-system-suspend.patch`: Quiesce Panfrost for a system suspend
   and run its resume path after the wake.
+- `0081-vc4-clipped-fetch-bounds.patch`: Round clipped fetches from their
+  endpoints on HVS5 and HVS6. Check each linear plane's stride and storage.
+  Round line-buffer widths up for narrow video sources.
 
 ## Upstream file inventory
 

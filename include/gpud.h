@@ -57,6 +57,8 @@ struct gpud_hvs_irqs { unsigned long long calls, unhandled, eof, short_frames; }
 int gpud_vc4_hvs_irq_stats(void *device, struct gpud_hvs_irqs *stats);
 #define GPUD_V3D_IDLE_NS 5000000000ULL
 #define GPUD_V3D_COLLECT_IDLE_NS 250000000ULL
+#define GPUD_V3D_COLLECT_DOUBLINGS 5U
+#define GPUD_V3D_COLLECT_BATCHES 4U
 #define GPUD_GPU_INPUT_REPORT_NS 10000000000ULL
 #define GPUD_COLLECT_REPORT_NS 60000000000ULL
 #define GPUD_V3D_COLLECT_OBJECTS 64U

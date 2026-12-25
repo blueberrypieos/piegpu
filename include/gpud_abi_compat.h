@@ -11,7 +11,9 @@ struct gpud_memory_budget {
     unsigned long long objects, bytes, object_limit, byte_limit;
 };
 #define PIEGPU_DMA_MASK_DEFAULT ((1ULL << 30) - 1)
+#define PIEGPU_TARGET_HVS 2U
 #define PIEGPU_TARGET_REACH_VERIFIED (1U << 2)
+#define PIEGPU_TARGET_PLANE_FORMATS (1U << 3)
 static inline unsigned long long piegpu_gpu_dma_mask(void)
 {
     struct gpud_target_info info;
@@ -21,6 +23,11 @@ static inline int piegpu_gpu_target_flags(unsigned int flags)
 {
     struct gpud_target_info info;
     return !gpud_platform_target(GPUD_TARGET_GPU, &info) && (info.flags & flags) == flags;
+}
+static inline int piegpu_plane_formats(void)
+{
+    struct gpud_target_info info;
+    return !gpud_platform_target(PIEGPU_TARGET_HVS, &info) && (info.flags & PIEGPU_TARGET_PLANE_FORMATS);
 }
 #define gpud_gpu_dma_mask() piegpu_gpu_dma_mask()
 #define gpud_gpu_dma_verified() piegpu_gpu_target_flags(PIEGPU_TARGET_REACH_VERIFIED)

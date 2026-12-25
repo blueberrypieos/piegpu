@@ -14,6 +14,7 @@
 #include "piegpu_bundle.h"
 
 _Static_assert(PIEGPU_TARGET_REACH_VERIFIED == kPIEGfxTargetReachVerified, "target flag");
+_Static_assert(PIEGPU_TARGET_HVS == kPIEGfxTargetHVS, "display target");
 int piegpu_target_ready(unsigned int target)
 {
     const unsigned int ready = kPIEGfxTargetAvailable | kPIEGfxTargetRetirementReady;

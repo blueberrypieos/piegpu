@@ -363,6 +363,7 @@ Files-Included:
  patches/linux/0078-v3d-overflow-handover.patch
  patches/linux/0079-v3d-overflow-reuse.patch
  patches/linux/0080-v3d-stuck-core-interrupt.patch
+ patches/linux/0081-vc4-clipped-fetch-bounds.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -1011,6 +1012,7 @@ Files: patches/linux/0003-vc4-kms-only.patch
  patches/linux/0039-vc4-incoming-list-bounds.patch
  patches/linux/0067-vc4-gen6-incoming-records.patch
  patches/linux/0071-vc4-gen6-async-address.patch
+ patches/linux/0081-vc4-clipped-fetch-bounds.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
@@ -1107,12 +1109,12 @@ Files: patches/linux/0036-v3d-cpu-surface-access.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-or-later
 
-Files: patches/linux/0079-v3d-overflow-reuse.patch
-Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2014-2018 Broadcom / 2023 Raspberry Pi
-License: BSD-2-Clause AND GPL-2.0-or-later
-
 Files: patches/linux/0080-v3d-stuck-core-interrupt.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2014-2018 Broadcom
+License: BSD-2-Clause AND GPL-2.0-or-later
+
+Files: patches/linux/0079-v3d-overflow-reuse.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2015-2018 Broadcom / 2014-2018 Broadcom / 2023 Raspberry Pi
 License: BSD-2-Clause AND GPL-2.0-or-later
 
 Files: patches/linux/0075-v3d-submission-errors.patch

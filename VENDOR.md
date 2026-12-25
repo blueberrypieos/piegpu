@@ -10,7 +10,7 @@ DMA GEM mappings, DMA-buffer imports, CPU access and native job validation
 serve the in-process DRM handlers. Surfaces and timeline ports enter through
 the Mach services. The process ioctl table refuses descriptor transports.
 
-The driver ABI and protocol headers come from piedisplay-dev version 1.
+The driver ABI and protocol headers come from piedisplay-dev version 8.
 
 ## Applied patches
 
@@ -99,3 +99,4 @@ The PRIME patch passes explicit flags. The V3D target patch bounds native DMA.
 - `0078-v3d-overflow-handover.patch`
 - `0079-v3d-overflow-reuse.patch`
 - `0080-v3d-stuck-core-interrupt.patch`
+- `0081-vc4-clipped-fetch-bounds.patch`

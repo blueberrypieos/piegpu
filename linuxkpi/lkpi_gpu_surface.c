@@ -5,10 +5,13 @@
 #include <linux/iosys-map.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
+#include <lkpi/darwin.h>
 #include <lkpi/lkpi.h>
+#include "gpud.h"
 #include "gpud_gpu_memory.h"
 #include "gpud_gpu_address.h"
 #include <lkpi/panfrost.h>
@@ -18,6 +21,7 @@ struct gpu_surface {
     struct dma_buf *buffer;
     struct gpud_gpu_memory memory;
     struct lkpi_page_range range;
+    bool display_pool;
     struct page pages[];
 };
 struct surface_index {
@@ -28,7 +32,22 @@ static struct surface_index surface_cache;
 static DEFINE_SPINLOCK(surface_lock);
 static DEFINE_MUTEX(import_lock);
 static struct workqueue_struct *release_queue;
+static struct { unsigned long long at; unsigned int waiting, tries; bool left; } display_images;
 
+static bool surface_in_display_pool(const struct gpud_gpu_memory *memory)
+{
+    int length=0;
+    const void *value=of_get_property(of_find_node_by_path("/chosen"),"pieboot,display-pool",&length);
+    u64 range[2];
+    if (!value || length!=sizeof(range) || !memory->count) return false;
+    memcpy(range,value,sizeof(range));
+    if (range[0]>U64_MAX-range[1]) return false;
+    for (unsigned int i=0;i<memory->count;i++) {
+        const struct gpud_gpu_segment *segment=&memory->segments[i];
+        if (segment->bus<range[0] || segment->length>range[1] || segment->bus-range[0]>range[1]-segment->length) return false;
+    }
+    return true;
+}
 static unsigned int surface_bucket(unsigned int identity)
 {
     unsigned int hash=identity*2654435769U;
@@ -143,12 +162,52 @@ static void surface_vunmap(struct dma_buf *buffer, struct iosys_map *map)
     (void)map;
     gpud_gpu_memory_cpu_end(surface->memory.handle);
 }
+static void display_image_retired(void *context)
+{
+    (void)context;
+    spin_lock(&surface_lock);
+    display_images.waiting--;
+    spin_unlock(&surface_lock);
+}
+static void display_image_released(void *handle)
+{
+    unsigned long long at=lkpi_darwin_uptime_ns()+GPUD_V3D_COLLECT_IDLE_NS;
+    spin_lock(&surface_lock);
+    if (!display_images.waiting++ || at<display_images.at) display_images.at=at;
+    display_images.tries=0;
+    spin_unlock(&surface_lock);
+    if (gpud_gpu_memory_on_retire(handle,display_image_retired,NULL)) display_image_retired(NULL);
+}
 static void surface_release_work(struct work_struct *work)
 {
     struct gpu_surface *surface = container_of(work, struct gpu_surface, release);
     lkpi_page_range_del(&surface->range);
+    if (surface->display_pool) display_image_released(surface->memory.handle);
     gpud_platform_memory_free(surface->memory.handle);
     kfree(surface);
+}
+unsigned long long gpud_gpu_surface_display_at(void)
+{
+    spin_lock(&surface_lock);
+    unsigned long long at=display_images.waiting?display_images.at:~0ULL;
+    spin_unlock(&surface_lock);
+    return at;
+}
+unsigned int gpud_gpu_surface_display_due(void)
+{
+    if (lkpi_darwin_uptime_ns()<gpud_gpu_surface_display_at()) return 0;
+    spin_lock(&surface_lock);
+    unsigned int batches=display_images.left?GPUD_V3D_COLLECT_BATCHES:1;
+    spin_unlock(&surface_lock);
+    return batches;
+}
+void gpud_gpu_surface_display_tried(void)
+{
+    spin_lock(&surface_lock);
+    display_images.at=lkpi_darwin_uptime_ns()+(GPUD_V3D_COLLECT_IDLE_NS<<display_images.tries);
+    if (display_images.tries<GPUD_V3D_COLLECT_DOUBLINGS) display_images.tries++;
+    display_images.left=display_images.waiting;
+    spin_unlock(&surface_lock);
 }
 static void surface_release(struct dma_buf *buffer)
 {
@@ -226,6 +285,7 @@ void *gpud_gpu_surface_export(unsigned int port, unsigned int identity)
     surface = kzalloc(struct_size(surface, pages, pages), GFP_KERNEL);
     if (!surface) { mutex_unlock(&import_lock); gpud_platform_memory_free(memory.handle); return ERR_PTR(-ENOMEM); }
     surface->memory = memory;
+    surface->display_pool = surface_in_display_pool(&memory);
     surface->range = (struct lkpi_page_range){ .imported = true, .npages = pages,
         .pages = surface->pages, .md = memory.handle, .uncached = true };
     for (unsigned long i = 0; i < pages; i++) {

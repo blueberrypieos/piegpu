@@ -1277,13 +1277,18 @@ static int gpu_collect_chunks(void)
     if (budget.objects<budget.object_limit-budget.object_limit/8 && budget.bytes<budget.byte_limit-budget.byte_limit/8) return 1;
     return (int)(budget.object_limit/gpud_gpu_release_chunk())+1;
 }
-static int gpu_collect_retained(void)
+static void gpu_retire_display(unsigned int batches)
+{
+    while (batches-->1 && gpud_gpu_surface_display_at()!=~0ULL && gpud_gpu_retirement_pending())
+        gpud_gpu_retire_batch(gpud_gpu_release_chunk());
+}
+static int gpu_collect_retained(unsigned int display)
 {
     int pending=gpud_gpu_retirement_pending();
     unsigned int held=0;
     unsigned long long bytes=0;
     gpud_gpu_retirement_held(&held,&bytes);
-    int force=collect_close || gpu_collect_pressure(held,bytes);
+    int force=collect_close || gpu_collect_pressure(held,bytes) || display;
     if (collect_close && !users && gpu && !held && !reclaim_scan) return stop_gpu(0);
     if (!pending && !reclaim_scan) return 0;
     if (!force && gpud_gpu_requests_pending()) { gpu_activity(); return 0; }
@@ -1315,6 +1320,7 @@ static int gpu_collect_retained(void)
     if (!error) {
         int chunks=gpu_collect_chunks();
         for (int i=0;i<chunks && (!i || gpud_gpu_retirement_pending());i++) gpud_gpu_retire_batch(gpud_gpu_release_chunk());
+        gpu_retire_display(display);
     }
     if (!error) error=gpud_gpu_retirement_error();
     if (!error) {
@@ -1337,24 +1343,19 @@ static int gpu_collect_retained(void)
     }
     return error;
 }
-static int v3d_collect(void)
+static int gpu_collect_cycled(unsigned int display)
 {
-    if (!broken) broken=gpud_gpu_device_error()?:gpud_gpu_retirement_error();
-    if (broken) return broken;
-    struct gpu_session *s;
-    list_for_each_entry(s,&sessions,link) if (!gpud_gpu_idle(s)) { gpu_activity(); return 0; }
-    if (gpud_v3d_stay_powered()) return gpu_collect_retained();
     int pending=gpud_gpu_retirement_pending();
     unsigned int held=0;
     unsigned long long bytes=0;
     gpud_gpu_retirement_held(&held,&bytes);
     int pressure=gpu_collect_pressure(held,bytes);
-    int force=pressure && (pending || reclaim_scan);
+    int force=(pressure || display) && (pending || reclaim_scan);
     if (!force && gpud_gpu_requests_pending()) { gpu_activity(); return 0; }
     int due=gpu_idle_due();
     if (due<0) return due;
     if (force && gpud_gpu_requests_pending()) due=0;
-    if (gpu && force && !due && !suspended) return gpu_collect_retained();
+    if (gpu && force && !due && !suspended) return gpu_collect_retained(display);
     if (!gpu && !due && !pending) return 0;
     if (gpu && !due && !force) return 0;
     if (gpu && (reclaim_scan || pending || !suspended)) {
@@ -1370,7 +1371,7 @@ static int v3d_collect(void)
         due=0;
     }
     if (gpu && !due && !pending) return 0;
-    if (gpu && force && !due && !suspended) return gpu_collect_retained();
+    if (gpu && force && !due && !suspended) return gpu_collect_retained(display);
     lkpi_darwin_io_begin();
     int error=0;
     if (gpu && !suspended) {
@@ -1386,7 +1387,7 @@ static int v3d_collect(void)
     if (!error && due) error=gpu_power_off();
     if (!error) {
         gpud_phase("gpu.collect.backing.begin",users,0);
-        if (gpu && !due) gpud_gpu_retire_batch(gpud_gpu_release_chunk());
+        if (gpu && !due) { gpud_gpu_retire_batch(gpud_gpu_release_chunk()); gpu_retire_display(display); }
         else if (gpu || due) gpud_gpu_retire_buffers();
         else gpud_gpu_retry_buffers();
         gpud_phase("gpu.collect.backing.end",users,0);
@@ -1399,6 +1400,20 @@ static int v3d_collect(void)
         gpud_gpu_retirement_fail(error);
         broken=error; gpud_gpu_state_set(GPUD_GPU_FAILED,error);
     }
+    return error;
+}
+static int v3d_collect(void)
+{
+    if (!broken) broken=gpud_gpu_device_error()?:gpud_gpu_retirement_error();
+    if (broken) return broken;
+    struct gpu_session *s;
+    list_for_each_entry(s,&sessions,link) if (!gpud_gpu_idle(s)) { gpu_activity(); return 0; }
+    unsigned int held=0;
+    unsigned long long bytes=0;
+    gpud_gpu_retirement_held(&held,&bytes);
+    unsigned int display=held?gpud_gpu_surface_display_due():0;
+    int error=gpud_v3d_stay_powered()?gpu_collect_retained(display):gpu_collect_cycled(display);
+    if (display) gpud_gpu_surface_display_tried();
     return error;
 }
 unsigned long long gpud_gpu_input_due(void)
@@ -1426,8 +1441,13 @@ unsigned long long gpud_gpu_maintenance_due(unsigned long long now)
 }
 static unsigned long long v3d_due(unsigned long long now)
 {
-    return gpud_v3d_maintenance_due(reclaim_scan || collect_close || gpud_gpu_retirement_pending(),
+    unsigned long long due=gpud_v3d_maintenance_due(reclaim_scan || collect_close || gpud_gpu_retirement_pending(),
         retained_power,gpud_v3d_stay_powered(),idle_armed,idle_since,now);
+    unsigned int held=0;
+    unsigned long long bytes=0;
+    gpud_gpu_retirement_held(&held,&bytes);
+    unsigned long long display=held && !broken?gpud_gpu_surface_display_at():~0ULL;
+    return display<due?display:due;
 }
 int gpud_gpu_collect(void)
 {
