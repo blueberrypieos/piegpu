@@ -1,3 +1,9 @@
+piegpu (11) blueberry-pie-os; urgency=medium
+
+  * Build with pietoolchain-host 0.3.8.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 08:55:43 +0000
+
 piegpu (10) blueberry-pie-os; urgency=medium
 
   * Add piegpu-adreno for the Adreno 650 on the SM8250.
