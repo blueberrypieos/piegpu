@@ -304,7 +304,7 @@ static int adreno_submit(struct gpu_session *s, struct gpud_gpu_call *call, unsi
 		for (unsigned int i = 0; i < call->bo_count; i++)
 			job_bo(job, call->bos[i]);
 		struct drm_msm_gem_submit submit = {
-			.flags = MSM_PIPE_3D0 | MSM_SUBMIT_SYNCOBJ_OUT | (input ? MSM_SUBMIT_SYNCOBJ_IN : 0),
+			.flags = MSM_PIPE_3D0 | MSM_SUBMIT_NO_IMPLICIT | MSM_SUBMIT_SYNCOBJ_OUT | (input ? MSM_SUBMIT_SYNCOBJ_IN : 0),
 			.nr_bos = job->count, .nr_cmds = args->command_count,
 			.bos = (uintptr_t)job->bos, .cmds = (uintptr_t)job->cmds,
 			.in_syncobjs = input ? (uintptr_t)&wait : 0, .nr_in_syncobjs = !!input,
