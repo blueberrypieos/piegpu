@@ -48,9 +48,25 @@ PANFROST_LINUX_SRCS := drivers/iommu/io-pgtable-arm.c \
 	$(addprefix drivers/gpu/drm/panfrost/,panfrost_drv.c panfrost_device.c panfrost_gpu.c \
 		panfrost_job.c panfrost_gem.c panfrost_mmu.c pie_panfrost.c)
 
-GPUD_LKPI_SRCS := $(CORE_LKPI_SRCS) $(VC4_LKPI_SRCS) $(V3D_LKPI_SRCS) $(PANFROST_LKPI_SRCS)
-GPUD_DARWIN_SRCS := $(CORE_DARWIN_SRCS) $(VC4_DARWIN_SRCS) $(V3D_DARWIN_SRCS) $(PANFROST_DARWIN_SRCS)
-GPUD_LINUX_SRCS := $(CORE_LINUX_SRCS) $(VC4_LINUX_SRCS) $(V3D_LINUX_SRCS) $(PANFROST_LINUX_SRCS)
+ADRENO_LKPI_SRCS := linuxkpi/lkpi_adreno.c linuxkpi/lkpi_adreno_maps.c linuxkpi/lkpi_opp.c linuxkpi/lkpi_panfrost.c linuxkpi/lkpi_regulator.c \
+	daemon/adreno_backend.c
+ADRENO_DARWIN_SRCS := daemon/bundle_adreno.c linuxkpi/darwin_adreno.c
+ADRENO_LINUX_SRCS := drivers/iommu/io-pgtable-arm.c \
+	$(addprefix drivers/gpu/drm/,drm_exec.c drm_gpuvm.c) \
+	$(addprefix drivers/gpu/drm/msm/,msm_drv.c msm_fence.c msm_gem.c msm_gem_prime.c msm_gem_submit.c \
+		msm_gem_vma.c msm_gpu.c msm_io_utils.c msm_iommu.c msm_ringbuffer.c msm_submitqueue.c \
+		msm_syncobj.c pie_adreno.c) \
+	$(addprefix drivers/gpu/drm/msm/adreno/,a6xx_catalog.c a6xx_gmu.c a6xx_gpu.c a6xx_hfi.c \
+		a6xx_preempt.c adreno_device.c adreno_gpu.c)
+
+GPUD_LKPI_SRCS := $(sort $(CORE_LKPI_SRCS) $(VC4_LKPI_SRCS) $(V3D_LKPI_SRCS) $(PANFROST_LKPI_SRCS) $(ADRENO_LKPI_SRCS))
+GPUD_DARWIN_SRCS := $(sort $(CORE_DARWIN_SRCS) $(VC4_DARWIN_SRCS) $(V3D_DARWIN_SRCS) $(PANFROST_DARWIN_SRCS) $(ADRENO_DARWIN_SRCS))
+GPUD_LINUX_SRCS := $(sort $(CORE_LINUX_SRCS) $(VC4_LINUX_SRCS) $(V3D_LINUX_SRCS) $(PANFROST_LINUX_SRCS) $(ADRENO_LINUX_SRCS))
+
+MSM_REGISTERS := $(TREE)/drivers/gpu/drm/msm/registers
+ADRENO_REGISTERS := a6xx a6xx_descriptors a6xx_enums a6xx_gmu a6xx_perfcntrs a7xx_enums a7xx_perfcntrs \
+	adreno_common adreno_pm4
+ADRENO_HEADERS := $(addprefix $(TREE)/adreno-registers/,$(addsuffix .xml.h,$(ADRENO_REGISTERS)))
 
 GPUD_PATCHES := $(sort $(wildcard patches/linux/*.patch))
 GPUD_LINUX_FLAGS = -nostdinc -isystem $(RESOURCE)/include -DPIEDRM=1 \
@@ -62,3 +78,4 @@ GPUD_LINUX_FLAGS = -nostdinc -isystem $(RESOURCE)/include -DPIEDRM=1 \
     -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
     -Werror=int-conversion -Werror=return-type -Werror=implicit-int \
     -I$(TREE)/drivers/gpu/drm/panfrost
+ADRENO_FLAGS = -I$(TREE)/drivers/gpu/drm/msm -I$(TREE)/drivers/gpu/drm/msm/adreno -I$(TREE)/adreno-registers

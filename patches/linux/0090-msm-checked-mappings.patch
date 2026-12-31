@@ -1,0 +1,234 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Check memory before a session's page table maps it
+ Every range passes the pie-gpud DMA check, which also marks the memory as
+ reachable by the GPU. The check gives the address on the bus, which the
+ table needs. Physical addresses belong to pie-gpud.
+ Client-managed mappings are refused, because their page tables would come
+ from outside the checked pool. A table is flushed before it is freed even
+ while the GPU idles, since it may still have power.
+ Each table counts the memory that it maps, until the entries are gone and
+ flushed or the table is freed.
+ A session's table knows its parent before its first flush.
+ When one page of a range is not mapped, the rest still leaves the table.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -6,6 +6,7 @@
+  * Copyright (c) 2014 The Linux Foundation. All rights reserved.
+  */
+ /* Modified 2026-12-23: Leave the zap shader, the secure firmware and on-chip memory to the kernel (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Refuse client-managed page tables (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/ascii85.h>
+ #include <linux/interconnect.h>
+@@ -502,6 +503,11 @@
+ 			return UERR(EPERM, drm, "invalid permissions");
+ 		return msm_context_set_sysprof(ctx, gpu, value);
+ 	case MSM_PARAM_EN_VM_BIND:
++#if defined(PIEDRM)
++		if (value)
++			return UERR(EOPNOTSUPP, drm, "client-managed mappings are off");
++		return 0;
++#endif
+ 		/* We can only support VM_BIND with per-process pgtables: */
+ 		if (ctx->vm == gpu->vm)
+ 			return UERR(EINVAL, drm, "requires per-process pgtables");
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -3,10 +3,16 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Check and translate memory before a session's table maps it, and flush before a table is freed (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Count the memory that a session's table maps (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Know the parent of a session's table before its first flush (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Go on with the next page when one page of a range is not mapped (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/adreno-smmu-priv.h>
+ #include <linux/io-pgtable.h>
+ #include <linux/kmemleak.h>
++#include <lkpi/adreno.h>
++#include <lkpi/adreno_maps.h>
+ #include "msm_drv.h"
+ #include "msm_gpu_trace.h"
+ #include "msm_mmu.h"
+@@ -36,6 +42,10 @@
+ 
+ 	/** @root_page_table: Stores the root page table pointer. */
+ 	void *root_page_table;
++#if defined(PIEDRM)
++
++	struct lkpi_adreno_maps *maps;
++#endif
+ };
+ static struct msm_iommu_pagetable *to_pagetable(struct msm_mmu *mmu)
+ {
+@@ -104,6 +114,9 @@
+ 	struct msm_iommu_pagetable *pagetable = to_pagetable(mmu);
+ 	struct io_pgtable_ops *ops = pagetable->pgtbl_ops;
+ 	int ret = 0;
++#if defined(PIEDRM)
++	u64 first = iova;
++#endif
+ 
+ 	while (size) {
+ 		size_t pgsize, count;
+@@ -114,12 +127,21 @@
+ 		unmapped = ops->unmap_pages(ops, iova, pgsize, count, NULL);
+ 		if (unmapped <= 0) {
+ 			ret = -EINVAL;
++#if defined(PIEDRM)
++			iommu_flush_iotlb_all(to_msm_iommu(pagetable->parent)->domain);
++			lkpi_adreno_maps_drop(pagetable->maps, first, iova - first);
++#endif
+ 			/*
+ 			 * Continue attempting to unamp the remained of the
+ 			 * range, so we don't end up with some dangling
+ 			 * mapped pages
+ 			 */
++#if defined(PIEDRM)
++			unmapped = min_t(size_t, size, 1ul << __ffs(pagetable->pgsize_bitmap));
++			first = iova + unmapped;
++#else
+ 			unmapped = PAGE_SIZE;
++#endif
+ 		}
+ 
+ 		iova += unmapped;
+@@ -127,6 +149,9 @@
+ 	}
+ 
+ 	iommu_flush_iotlb_all(to_msm_iommu(pagetable->parent)->domain);
++#if defined(PIEDRM)
++	lkpi_adreno_maps_drop(pagetable->maps, first, iova - first);
++#endif
+ 
+ 	return ret;
+ }
+@@ -191,6 +216,15 @@
+ 		size = min_t(size_t, size, len);
+ 		off = 0;
+ 
++#if defined(PIEDRM)
++		int refused = lkpi_adreno_reach(phys, size, &phys);
++		if (!refused)
++			refused = lkpi_adreno_maps_add(pagetable->maps, addr, size, sg_page(sg));
++		if (refused) {
++			msm_iommu_pagetable_unmap(mmu, iova, addr - iova);
++			return refused;
++		}
++#endif
+ 		while (size) {
+ 			size_t pgsize, count, mapped = 0;
+ 			int ret;
+@@ -210,6 +244,9 @@
+ 
+ 			if (ret) {
+ 				msm_iommu_pagetable_unmap(mmu, iova, addr - iova);
++#if defined(PIEDRM)
++				lkpi_adreno_maps_drop(pagetable->maps, addr, size);
++#endif
+ 				return -EINVAL;
+ 			}
+ 		}
+@@ -242,6 +279,9 @@
+ 	mutex_unlock(&iommu->init_lock);
+ 
+ 	free_io_pgtable_ops(pagetable->pgtbl_ops);
++#if defined(PIEDRM)
++	lkpi_adreno_maps_end(pagetable->maps);
++#endif
+ 	kfree(pagetable);
+ }
+ 
+@@ -450,14 +490,18 @@
+ 	struct msm_iommu_pagetable *pagetable = cookie;
+ 	struct adreno_smmu_priv *adreno_smmu;
+ 
++#if !defined(PIEDRM)
+ 	if (!pm_runtime_get_if_in_use(pagetable->iommu_dev))
+ 		return;
+ 
++#endif
+ 	adreno_smmu = dev_get_drvdata(pagetable->parent->dev);
+ 
+ 	pagetable->tlb->tlb_flush_all((void *)adreno_smmu->cookie);
++#if !defined(PIEDRM)
+ 
+ 	pm_runtime_put_autosuspend(pagetable->iommu_dev);
++#endif
+ }
+ 
+ static void msm_iommu_tlb_flush_walk(unsigned long iova, size_t size,
+@@ -466,14 +510,18 @@
+ 	struct msm_iommu_pagetable *pagetable = cookie;
+ 	struct adreno_smmu_priv *adreno_smmu;
+ 
++#if !defined(PIEDRM)
+ 	if (!pm_runtime_get_if_in_use(pagetable->iommu_dev))
+ 		return;
+ 
++#endif
+ 	adreno_smmu = dev_get_drvdata(pagetable->parent->dev);
+ 
+ 	pagetable->tlb->tlb_flush_walk(iova, size, granule, (void *)adreno_smmu->cookie);
++#if !defined(PIEDRM)
+ 
+ 	pm_runtime_put_autosuspend(pagetable->iommu_dev);
++#endif
+ }
+ 
+ static void msm_iommu_tlb_add_page(struct iommu_iotlb_gather *gather,
+@@ -524,6 +572,15 @@
+ 	pagetable = kzalloc(sizeof(*pagetable), GFP_KERNEL);
+ 	if (!pagetable)
+ 		return ERR_PTR(-ENOMEM);
++#if defined(PIEDRM)
++	pagetable->parent = parent;
++	pagetable->tlb = ttbr1_cfg->tlb;
++	pagetable->maps = lkpi_adreno_maps_create();
++	if (!pagetable->maps) {
++		kfree(pagetable);
++		return ERR_PTR(-ENOMEM);
++	}
++#endif
+ 
+ 	msm_mmu_init(&pagetable->base, parent->dev, &pagetable_funcs,
+ 		MSM_MMU_IOMMU_PAGETABLE);
+@@ -569,6 +626,9 @@
+ 		&ttbr0_cfg, pagetable);
+ 
+ 	if (!pagetable->pgtbl_ops) {
++#if defined(PIEDRM)
++		lkpi_adreno_maps_end(pagetable->maps);
++#endif
+ 		kfree(pagetable);
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+@@ -584,6 +644,9 @@
+ 			iommu->pagetables--;
+ 			mutex_unlock(&iommu->init_lock);
+ 			free_io_pgtable_ops(pagetable->pgtbl_ops);
++#if defined(PIEDRM)
++			lkpi_adreno_maps_end(pagetable->maps);
++#endif
+ 			kfree(pagetable);
+ 			return ERR_PTR(ret);
+ 		}
+@@ -609,9 +672,11 @@
+ 	}
+ 	mutex_unlock(&iommu->init_lock);
+ 
++#if !defined(PIEDRM)
+ 	/* Needed later for TLB flush */
+ 	pagetable->parent = parent;
+ 	pagetable->tlb = ttbr1_cfg->tlb;
++#endif
+ 	pagetable->pgsize_bitmap = ttbr0_cfg.pgsize_bitmap;
+ 	pagetable->ttbr = ttbr0_cfg.arm_lpae_s1_cfg.ttbr;
+ 

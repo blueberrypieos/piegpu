@@ -559,6 +559,7 @@ of_clk_get_locked(struct device_node *np, int index, const char *con_id)
 		return ERR_PTR(-ENOENT);
 	struct clk_core *core;
 	if (of_device_is_compatible(np, "arm,mali-bifrost") ||
+	    of_device_is_compatible(np, "arm,mali-valhall-jm") ||
 	    of_device_is_compatible(np, "allwinner,sun50i-h616-mali")) {
 		const char *name = NULL;
 		if (index && (of_property_read_string_index(np, "clock-names", index, &name) ||

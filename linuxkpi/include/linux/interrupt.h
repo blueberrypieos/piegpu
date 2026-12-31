@@ -6,6 +6,7 @@
 #include <linux/types.h>
 #include <linux/irqreturn.h>
 #include <linux/hardirq.h>
+#include <linux/hrtimer.h>
 #include <linux/irqflags.h>
 #include <linux/workqueue.h>
 #include <linux/kernel.h>

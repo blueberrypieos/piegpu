@@ -3,6 +3,7 @@
 #ifndef _LKPI_LINUX_CAPABILITY_H
 #define _LKPI_LINUX_CAPABILITY_H
 #include <linux/types.h>
+#define CAP_SYS_RAWIO 17
 #define CAP_SYS_ADMIN 21
 #define CAP_SYS_NICE 23
 #define CAP_PERFMON 38

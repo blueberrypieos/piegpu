@@ -1,0 +1,54 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Import surfaces whose pieces are smaller than a page.
+ The kernel's pages are 4 KiB and pages here are 16 KiB, so a surface can come
+ in 4 KiB pieces. The helper that lists an import's pages counted each piece as
+ a page and ran out of room. A failed import also freed the caller's table.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-12-23: Build without the display half (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-23: Leave the wait before a close to the backend (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-23: Return an unused address after a failed mapping (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Import memory that comes in pieces smaller than a page, and leave the table to the caller if an import fails (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-map-ops.h>
+ #include <linux/vmalloc.h>
+@@ -1344,7 +1345,20 @@
+ 		goto fail;
+ 	}
+ 
++#if defined(PIEDRM)
++	struct scatterlist *sg;
++	size_t done = 0;
++	unsigned int i;
++
++	for_each_sgtable_sg(sgt, sg, i) {
++		for (size_t at = PAGE_ALIGN(done); at < min(done + sg->length, size); at += PAGE_SIZE)
++			msm_obj->pages[at / PAGE_SIZE] = sg_page(sg) + (sg->offset + at - done) / PAGE_SIZE;
++		done += sg->length;
++	}
++	ret = done == size ? 0 : -EINVAL;
++#else
+ 	ret = drm_prime_sg_to_page_array(sgt, msm_obj->pages, npages);
++#endif
+ 	if (ret) {
+ 		msm_gem_unlock(obj);
+ 		goto fail;
+@@ -1365,6 +1379,11 @@
+ 	return obj;
+ 
+ fail:
++#if defined(PIEDRM)
++	kvfree(msm_obj->pages);
++	msm_obj->pages = NULL;
++	msm_obj->sgt = NULL;
++#endif
+ 	drm_gem_object_put(obj);
+ 	return ERR_PTR(ret);
+ }

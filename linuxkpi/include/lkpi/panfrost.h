@@ -9,6 +9,7 @@
 struct gpud_gpu_budget;
 struct lkpi_panfrost_pool;
 struct lkpi_panfrost_pool *lkpi_panfrost_pool_create(struct gpud_gpu_budget *);
+struct lkpi_panfrost_pool *lkpi_panfrost_pool_create_shared(void);
 void lkpi_panfrost_pool_destroy(struct lkpi_panfrost_pool *);
 void *lkpi_panfrost_pool_alloc(struct lkpi_panfrost_pool *,size_t,gfp_t);
 void lkpi_panfrost_pool_free(struct lkpi_panfrost_pool *,void *,size_t);

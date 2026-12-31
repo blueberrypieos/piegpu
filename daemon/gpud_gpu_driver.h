@@ -56,8 +56,11 @@ struct gpud_gpu_driver_ops {
     int (*reclaim)(unsigned long long);
     int (*suspend)(unsigned long long);
     int (*resume)(unsigned int);
+    int (*release)(struct gpu_session *,struct gpu_bo *);
+    unsigned int submit_opcode;
 };
 extern const struct gpud_gpu_driver_ops gpud_panfrost_ops;
+extern const struct gpud_gpu_driver_ops gpud_adreno_ops;
 struct device;
 struct v3d_dev;
 struct piegpu_v3d_hooks {
@@ -73,6 +76,7 @@ struct piegpu_v3d_hooks {
 extern const struct piegpu_v3d_hooks piegpu_v3d_hooks;
 void piegpu_gpu_use_v3d(const struct piegpu_v3d_hooks *hooks);
 void piegpu_gpu_use(const struct gpud_gpu_driver_ops *ops);
+void piegpu_gpu_use_adreno(const struct gpud_gpu_driver_ops *ops);
 struct gpu_bo *gpud_gpu_find_bo(struct gpu_session *,unsigned int);
 unsigned int gpud_gpu_session_count(void);
 #endif

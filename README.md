@@ -3,12 +3,12 @@
 # piegpu
 
 piegpu provides display and GPU drivers for pie-gpud, the display and GPU
-daemon of PIE. It runs the Linux DRM core, vc4, V3D and Panfrost inside the
+daemon of PIE. It runs the Linux DRM core, vc4, V3D, Panfrost and Adreno inside the
 pie-gpud process. PIEGfx provides hardware access, memory retirement and
 console recovery.
 
 piegpu needs piedisplay, which ships pie-gpud, its launchd job and the
-driver ABI. It builds four packages:
+driver ABI. It builds five packages.
 
 - piegpu-core installs `/usr/lib/piegpu/libpiegpu-core.dylib`, the shared
   library of the drivers. It holds the Linux kernel interfaces, the DRM
@@ -20,6 +20,9 @@ driver ABI. It builds four packages:
   fills the GPU role when the V3D GPU is usable.
 - piegpu-panfrost installs `/usr/lib/pie-gpud/drivers/piegpu-panfrost.bundle`.
   It fills the GPU role when the Mali GPU is usable.
+- piegpu-adreno installs `/usr/lib/pie-gpud/drivers/piegpu-adreno.bundle`.
+  It accepts the Adreno 650 on the SM8250 when PIEGfx offers the GPU.
+  It needs the SQE, GMU and zap files under `/usr/share/firmware`.
 
 Each bundle depends on piegpu-core of the same version and on
 `pie-gpud-driver-abi-1`, and uses priority 0. The bundles share the
@@ -89,7 +92,7 @@ the device tree nodes read and the time spent reading them.
 
 ## GPU
 
-V3D and Panfrost share one session core for buffers, timelines, jobs, waits
+V3D, Panfrost and Adreno share one session core for buffers, timelines, jobs, waits
 and accounting. See GPU-PROTOCOL.md for the service and KERNEL-REQUIREMENTS.md
 for the hardware contract. GPU clients are trusted. The drivers provide no
 isolation between admitted clients.
@@ -141,7 +144,7 @@ make PIE_SDKROOT="$SDK" PIETOOLCHAIN="$TOOLCHAIN" DESTDIR="$DESTDIR" install
 ```
 
 The build needs make, patch and Python 3, pietoolchain-host 0.3.3 or later,
-pietoolchain-sdk 0.3.6 or later, piedisplay-dev 8 and piegfx-dev 1. It
+pietoolchain-sdk 0.3.6 or later, piedisplay-dev 10 and piegfx-dev 8. It
 applies the patches to a copy of the vendored sources. The shared library
 takes pie-gpud's calls from the process at run time. It names each of them
 with `-U` at link time, so any other undefined symbol fails the link. Each

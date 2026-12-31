@@ -159,6 +159,7 @@ void lkpi_darwin_free(void *p, lkpi_size_t size)
 void *lkpi_darwin_shmem_alloc(lkpi_size_t size, void **va, void **map)
 {
     *map = NULL;
+    if (gpud_gpu_driver() == GPUD_GPU_DRIVER_VENDOR) return gpud_gpu_alloc(size, gpud_gpu_dma_mask(), 0, NULL, va);
     unsigned int flags = gpud_gpu_driver() == GPUD_GPU_DRIVER_PANFROST ? 0 : GPUD_GPU_ALLOC_CONTIGUOUS;
     return gpud_gpu_alloc(size, UINT32_MAX, flags, NULL, va);
 }

@@ -1,0 +1,409 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Fail jobs that cannot start, and stop the driver cleanly
+ Map imported buffers at once. Clock off after a failed start. Report hangs to
+ the job that caused them.
+ Count the words of each job as scheduler credits, so that the ring has room
+ for all jobs that it holds, also when they are written again after a hang.
+ A job without room fails and writes nothing.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2017-2019 The Linux Foundation. All rights reserved. */
++/* Modified 2026-12-23: Turn the clocks off again after a failed start (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+@@ -1174,6 +1175,9 @@
+ 	if (ret) {
+ 		disable_irq(gmu->gmu_irq);
+ 		a6xx_rpmh_stop(gmu);
++#if defined(PIEDRM)
++		clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
++#endif
+ 		pm_runtime_put(gmu->gxpd);
+ 		pm_runtime_put(gmu->dev);
+ 	}
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -4,6 +4,7 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ /* Modified 2026-12-23: Build without the display half (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Leave the wait before a close to the backend (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-map-ops.h>
+ #include <linux/vmalloc.h>
+@@ -74,12 +75,10 @@
+ 	if (msm_context_is_vmbind(ctx))
+ 		return;
+ 
+-	/*
+-	 * TODO we might need to kick this to a queue to avoid blocking
+-	 * in CLOSE ioctl
+-	 */
++#if !defined(PIEDRM)
+ 	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
+ 			      MAX_SCHEDULE_TIMEOUT);
++#endif
+ 
+ 	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
+ 	put_iova_spaces(obj, ctx->vm, true, "close");
+--- a/drivers/gpu/drm/msm/msm_gem_submit.c
++++ b/drivers/gpu/drm/msm/msm_gem_submit.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-31: Count the words of a job in the ring (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-fence-unwrap.h>
+ #include <linux/file.h>
+@@ -16,6 +17,9 @@
+ #include "msm_drv.h"
+ #include "msm_gpu.h"
+ #include "msm_gem.h"
++#if defined(PIEDRM)
++#include <lkpi/pie_adreno.h>
++#endif
+ #include "msm_gpu_trace.h"
+ #include "msm_syncobj.h"
+ 
+@@ -56,8 +60,14 @@
+ 		return ERR_PTR(ret);
+ 	}
+ 
++#if defined(PIEDRM)
++	ret = PIE_ADRENO_JOB_WORDS(nr_cmds) > PIE_ADRENO_RING_LIMIT ? -E2BIG :
++	      drm_sched_job_init(&submit->base, queue->entity,
++				 PIE_ADRENO_JOB_CREDITS(nr_cmds), queue, drm_client_id);
++#else
+ 	ret = drm_sched_job_init(&submit->base, queue->entity, 1, queue,
+ 				 drm_client_id);
++#endif
+ 	if (ret) {
+ 		kfree(submit->hw_fence);
+ 		kfree(submit);
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Report a hang to the job that caused it (GPL-2.0 section 2(a)). */
+ 
+ #include "drm/drm_drv.h"
+ 
+@@ -17,6 +18,9 @@
+ #include <linux/string_helpers.h>
+ #include <linux/devcoredump.h>
+ #include <linux/sched/task.h>
++#if defined(PIEDRM)
++#include <lkpi/pie_adreno.h>
++#endif
+ 
+ /*
+  * Power Management:
+@@ -489,6 +493,10 @@
+ 	/* Increment the fault counts */
+ 	submit->queue->faults++;
+ 
++#if defined(PIEDRM)
++	pie_adreno_job_failed(submit);
++	task = NULL;
++#else
+ 	task = get_pid_task(submit->pid, PIDTYPE_PID);
+ 	if (!task)
+ 		gpu->global_faults++;
+@@ -506,6 +514,7 @@
+ 		if (!vm->managed)
+ 			msm_gem_vm_unusable(submit->vm);
+ 	}
++#endif
+ 
+ 	get_comm_cmdline(submit, &comm, &cmd);
+ 
+--- a/drivers/gpu/drm/msm/msm_ringbuffer.c
++++ b/drivers/gpu/drm/msm/msm_ringbuffer.c
+@@ -3,14 +3,41 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Fail a job that cannot start (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Limit the jobs in the ring by their words (GPL-2.0 section 2(a)). */
+ 
+ #include "msm_ringbuffer.h"
+ #include "msm_gpu.h"
++#if defined(PIEDRM)
++#include <lkpi/pie_adreno.h>
++#endif
+ 
+ static uint num_hw_submissions = 8;
+ MODULE_PARM_DESC(num_hw_submissions, "The max # of jobs to write into ringbuffer (default 8)");
+ module_param(num_hw_submissions, uint, 0600);
+ 
++#if defined(PIEDRM)
++static struct dma_fence *msm_job_run(struct drm_sched_job *job)
++{
++	struct msm_gem_submit *submit = to_msm_submit(job);
++	struct msm_gpu *gpu = submit->gpu;
++	int ret;
++
++	mutex_lock(&gpu->lock);
++	ret = pie_adreno_job_begin(gpu, submit);
++	if (ret) {
++		mutex_unlock(&gpu->lock);
++		return ERR_PTR(ret);
++	}
++	pie_adreno_job_unpin(submit);
++	msm_fence_init(submit->hw_fence, submit->ring->fctx);
++	msm_gpu_submit(gpu, submit);
++	pm_runtime_put_autosuspend(&gpu->pdev->dev);
++	mutex_unlock(&gpu->lock);
++
++	return dma_fence_get(submit->hw_fence);
++}
++#else
+ static struct dma_fence *msm_job_run(struct drm_sched_job *job)
+ {
+ 	struct msm_gem_submit *submit = to_msm_submit(job);
+@@ -48,12 +75,19 @@
+ 
+ 	return dma_fence_get(submit->hw_fence);
+ }
++#endif
+ 
+ static void msm_job_free(struct drm_sched_job *job)
+ {
+ 	struct msm_gem_submit *submit = to_msm_submit(job);
+ 
+ 	drm_sched_job_cleanup(job);
++#if defined(PIEDRM)
++	if (!kref_read(&submit->hw_fence->refcount)) {
++		pie_adreno_job_unpin(submit);
++		msm_submit_retire(submit);
++	}
++#endif
+ 	msm_gem_submit_put(submit);
+ }
+ 
+@@ -68,7 +102,11 @@
+ 	struct drm_sched_init_args args = {
+ 		.ops = &msm_sched_ops,
+ 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
++#if defined(PIEDRM)
++		.credit_limit = PIE_ADRENO_RING_LIMIT,
++#else
+ 		.credit_limit = num_hw_submissions,
++#endif
+ 		.timeout = MAX_SCHEDULE_TIMEOUT,
+ 		.dev = gpu->dev->dev,
+ 	};
+--- a/drivers/gpu/drm/msm/pie_adreno.c
++++ b/drivers/gpu/drm/msm/pie_adreno.c
+@@ -1,8 +1,25 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /* Copyright (c) 2026 The Blueberry Pie OS Authors */
+ /* Modified 2026-12-23: Keep the GPU at one speed and let PIE reclaim memory (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Check private tables and handle job and power failures (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Take a job only with room for all of its words in the ring (GPL-2.0 section 2(a)). */
++#include <linux/dma-buf.h>
++#include <linux/kthread.h>
++#include <linux/pm_runtime.h>
++#include <linux/timer.h>
++#include <drm/drm_exec.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_prime.h>
++#include <lkpi/adreno.h>
++#include <lkpi/darwin.h>
++#include <lkpi/pie_adreno.h>
++#include "gpud_gpu_lifecycle.h"
+ #include "msm_drv.h"
++#include "msm_gem.h"
+ #include "msm_gpu.h"
++#include "adreno/a6xx_gpu.h"
+ void msm_devfreq_init(struct msm_gpu *gpu) { }
+ void msm_devfreq_cleanup(struct msm_gpu *gpu) { }
+ void msm_devfreq_resume(struct msm_gpu *gpu) { }
+@@ -12,3 +29,173 @@
+ void msm_devfreq_idle(struct msm_gpu *gpu) { }
+ int msm_gem_shrinker_init(struct drm_device *dev) { return 0; }
+ void msm_gem_shrinker_cleanup(struct drm_device *dev) { }
++
++static struct msm_gpu *loaded(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	return priv->gpu;
++}
++
++_Static_assert(PIE_ADRENO_RING_WORDS == MSM_GPU_RINGBUFFER_SZ / 4, "ring size");
++#define RING_WAIT_NS 100000000ULL
++bool pie_adreno_ring_room(struct msm_gem_submit *submit, unsigned long long wait_ns)
++{
++	struct msm_ringbuffer *ring = submit->ring;
++	struct msm_gpu *gpu = submit->gpu;
++	u32 words = PIE_ADRENO_JOB_WORDS(submit->nr_cmds), used = ring->next - ring->start;
++	unsigned long long until = lkpi_darwin_uptime_ns() + wait_ns;
++	for (;;) {
++		u32 free = (gpu->funcs->get_rptr(gpu, ring) + 2 * PIE_ADRENO_RING_WORDS - 1 - used) % PIE_ADRENO_RING_WORDS;
++		if (free >= words)
++			return true;
++		if (lkpi_darwin_uptime_ns() >= until)
++			break;
++		usleep_range(20, 50);
++	}
++	DRM_DEV_ERROR(&gpu->pdev->dev, "no room in the ring for a job of %u words\n", words);
++	return false;
++}
++int pie_adreno_job_begin(struct msm_gpu *gpu, struct msm_gem_submit *submit)
++{
++	int error = gpud_gpu_device_error() ? -EIO : submit->base.s_fence->finished.error;
++	if (!error && READ_ONCE(submit->queue->ctx->closed))
++		error = -ECANCELED;
++	if (error)
++		return error;
++	error = pm_runtime_resume_and_get(&gpu->pdev->dev);
++	if (error)
++		return error;
++	error = msm_gpu_hw_init(gpu);
++	if (error) {
++		DRM_DEV_ERROR(&gpu->pdev->dev, "the GPU did not start for a job: %d\n", error);
++	} else if (!pie_adreno_ring_room(submit, RING_WAIT_NS)) {
++		error = -EIO;
++	}
++	if (error)
++		pm_runtime_put_autosuspend(&gpu->pdev->dev);
++	return error;
++}
++void pie_adreno_job_unpin(struct msm_gem_submit *submit)
++{
++	struct msm_drm_private *priv = submit->dev->dev_private;
++	if (!submit->bos_pinned)
++		return;
++	mutex_lock(&priv->lru.lock);
++	for (int i = 0; i < submit->nr_bos; i++)
++		msm_gem_unpin_active(submit->bos[i].obj);
++	submit->bos_pinned = false;
++	mutex_unlock(&priv->lru.lock);
++}
++void pie_adreno_job_failed(struct msm_gem_submit *submit)
++{
++	to_msm_vm(submit->vm)->faults++;
++	if (!dma_fence_is_signaled(submit->hw_fence))
++		dma_fence_set_error(submit->hw_fence, -EIO);
++	lkpi_adreno_report_fault();
++}
++
++struct device *pie_adreno_gmu(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct msm_gpu *gpu = priv->gpu_pdev ? dev_to_gpu(&priv->gpu_pdev->dev) : NULL;
++	return gpu ? to_a6xx_gpu(to_adreno_gpu(gpu))->gmu.dev : NULL;
++}
++int pie_adreno_file_setup(struct drm_device *dev, struct drm_file *file)
++{
++	struct msm_gpu *gpu = loaded(dev);
++	if (!gpu)
++		return -ENODEV;
++	struct drm_gpuvm *vm = msm_context_vm(dev, file->driver_priv);
++	return IS_ERR_OR_NULL(vm) || vm == gpu->vm ? -ENOMEM : 0;
++}
++void pie_adreno_cancel(struct drm_file *file)
++{
++	struct msm_context *ctx = file->driver_priv;
++	WRITE_ONCE(ctx->closed, true);
++}
++int pie_adreno_session_error(struct drm_file *file)
++{
++	struct msm_context *ctx = file->driver_priv;
++	return !ctx->vm || to_msm_vm(ctx->vm)->unusable ? -EIO : 0;
++}
++int pie_adreno_import(struct drm_device *dev, struct drm_file *file, struct dma_buf *buffer, u32 *handle, u64 *address)
++{
++	struct msm_context *ctx = file->driver_priv;
++	int error = drm_gem_prime_dmabuf_to_handle(dev, file, buffer, handle);
++	if (error)
++		return error;
++	struct drm_gem_object *obj = drm_gem_object_lookup(file, *handle);
++	if (!obj)
++		return -EIO;
++	error = msm_gem_get_and_pin_iova(obj, ctx->vm, address);
++	if (!error) {
++		msm_gem_lock(obj);
++		msm_gem_unpin_locked(obj);
++		msm_gem_unlock(obj);
++	}
++	drm_gem_object_put(obj);
++	if (error)
++		drm_gem_handle_delete(file, *handle);
++	return error;
++}
++
++int pie_adreno_collect(struct drm_device *dev)
++{
++	struct msm_gpu *gpu = loaded(dev);
++	if (!gpu || !pm_runtime_enabled(&gpu->pdev->dev) || pm_runtime_status_suspended(&gpu->pdev->dev))
++		return 0;
++	int error = lkpi_pm_runtime_poll(&gpu->pdev->dev);
++	return error == -EBUSY || error == -EAGAIN ? 0 : error;
++}
++unsigned long long pie_adreno_due(struct drm_device *dev, unsigned long long now)
++{
++	struct msm_gpu *gpu = loaded(dev);
++	if (!gpu || !pm_runtime_enabled(&gpu->pdev->dev) || pm_runtime_status_suspended(&gpu->pdev->dev))
++		return ~0ULL;
++	return lkpi_pm_runtime_due(&gpu->pdev->dev, now);
++}
++
++static int jobs_done(void *context)
++{
++	struct msm_gpu *gpu = context;
++	mutex_lock(&gpu->lock);
++	int done = !gpu->active_submits;
++	mutex_unlock(&gpu->lock);
++	return done;
++}
++static unsigned long long clock_now(void) { return lkpi_darwin_uptime_ns(); }
++static void clock_pause(void) { usleep_range(100, 200); }
++static void queues_run(struct msm_gpu *gpu, bool run)
++{
++	for (int i = 0; i < gpu->nr_rings; i++) {
++		if (run)
++			drm_sched_wqueue_start(&gpu->rb[i]->sched);
++		else
++			drm_sched_wqueue_stop(&gpu->rb[i]->sched);
++	}
++}
++int pie_adreno_quiesce(struct drm_device *dev, unsigned long long deadline)
++{
++	struct msm_gpu *gpu = loaded(dev);
++	if (!gpu)
++		return 0;
++	queues_run(gpu, false);
++	int error = gpud_gpu_suspend_drain(jobs_done, gpu, deadline, clock_now, clock_pause);
++	if (!error) {
++		timer_delete_sync(&gpu->hangcheck_timer);
++		kthread_flush_worker(gpu->worker);
++		error = pm_runtime_force_suspend(&gpu->pdev->dev);
++	}
++	if (error)
++		queues_run(gpu, true);
++	return error;
++}
++int pie_adreno_unquiesce(struct drm_device *dev)
++{
++	struct msm_gpu *gpu = loaded(dev);
++	if (!gpu)
++		return 0;
++	int error = pm_runtime_force_resume(&gpu->pdev->dev);
++	queues_run(gpu, true);
++	return error;
++}

@@ -12,6 +12,7 @@
 #define sprintf		lkpi_sprintf
 #define vsprintf	lkpi_vsprintf
 #define snprintf	lkpi_snprintf
+#define sscanf	lkpi_sscanf
 #define vsnprintf	lkpi_vsnprintf
 #define scnprintf	lkpi_scnprintf
 #define vscnprintf	lkpi_vscnprintf

@@ -59,4 +59,8 @@ struct clk_bulk_data {
 	const char *id;
 	struct clk *clk;
 };
+/* Usage: get every clock the device's node names. Returns their number. */
+int devm_clk_bulk_get_all(struct device *dev, struct clk_bulk_data **clocks);
+int clk_bulk_prepare_enable(int count, const struct clk_bulk_data *clocks);
+void clk_bulk_disable_unprepare(int count, const struct clk_bulk_data *clocks);
 #endif

@@ -14,6 +14,9 @@ Each file retains the notices naming its authors and holders. They come from:
   the brcmstb I2C driver (drivers/i2c/busses/i2c-brcmstb.c);
 - Raspberry Pi Ltd: the BCM2711 and BCM2712 display support in vc4 (HVS5
   and HVS6, HDMI) and the raspberrypi/linux tree itself;
+- the freedreno project: the MSM driver's Adreno half (drivers/gpu/drm/msm),
+  first written by Rob Clark at Red Hat, with work by the Linux Foundation
+  and Google, and its register descriptions;
 - Red Hat: simpledrm, and much of the DRM core and its helpers;
 - Intel: the DRM core, atomic mode setting and its helpers;
 - AMD: the DRM GPU scheduler and dma-buf's reservation objects;

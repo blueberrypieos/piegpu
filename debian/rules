@@ -10,6 +10,7 @@ install:
 		CHECK_SYMBOLS=$(PIE_CROSS_ROOT)/usr/share/piedisplay/check-symbols.py \
 		SYMBOL_PROBE=$(PIE_CROSS_ROOT)/usr/share/piedisplay/symbol-clash.c \
 		O=$(OBJ) DESTDIR=$(ROOT) install
+	test -s $(ROOT)/usr/lib/pie-gpud/drivers/piegpu-adreno.bundle
 	install -Dm644 $(SRCROOT)/debian/piegpu-core.triggers $(ROOT)/DEBIAN/triggers
 
 .PHONY: install

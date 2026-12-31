@@ -10,6 +10,8 @@ Files-Included:
  Makefile
  README.md
  VENDOR.md
+ daemon/adreno_backend.c
+ daemon/bundle_adreno.c
  daemon/bundle_panfrost.c
  daemon/bundle_v3d.c
  daemon/bundle_vc4.c
@@ -28,6 +30,7 @@ Files-Included:
  debian/copyright
  debian/gbp.conf
  debian/lrc.config
+ debian/piegpu-adreno.files
  debian/piegpu-core.triggers
  debian/piegpu-panfrost.files
  debian/piegpu-v3d.files
@@ -55,7 +58,9 @@ Files-Included:
  include/gpud_registry.h
  include/gpud_timeline.h
  include/gpud_trace.h
+ include/piegpu_adreno.h
  include/piegpu_bundle.h
+ linuxkpi/darwin_adreno.c
  linuxkpi/darwin_base.c
  linuxkpi/darwin_iokit.c
  linuxkpi/include/asm/barrier.h
@@ -69,10 +74,14 @@ Files-Included:
  linuxkpi/include/asm/page.h
  linuxkpi/include/asm/processor.h
  linuxkpi/include/asm/types.h
+ linuxkpi/include/drm/display/drm_dsc.h
+ linuxkpi/include/generated/utsrelease.h
  linuxkpi/include/kunit/test-bug.h
  linuxkpi/include/kunit/visibility.h
+ linuxkpi/include/linux/adreno-smmu-priv.h
  linuxkpi/include/linux/anon_inodes.h
  linuxkpi/include/linux/aperture.h
+ linuxkpi/include/linux/ascii85.h
  linuxkpi/include/linux/atomic.h
  linuxkpi/include/linux/bitmap.h
  linuxkpi/include/linux/bitops.h
@@ -85,17 +94,20 @@ Files-Included:
  linuxkpi/include/linux/cc_platform.h
  linuxkpi/include/linux/cec.h
  linuxkpi/include/linux/cgroup_dmem.h
+ linuxkpi/include/linux/circ_buf.h
  linuxkpi/include/linux/clk-provider.h
  linuxkpi/include/linux/clk.h
  linuxkpi/include/linux/compiler.h
  linuxkpi/include/linux/compiler_attributes.h
  linuxkpi/include/linux/compiler_types.h
  linuxkpi/include/linux/completion.h
+ linuxkpi/include/linux/cpufreq.h
  linuxkpi/include/linux/cpumask.h
  linuxkpi/include/linux/dcache.h
  linuxkpi/include/linux/debugfs.h
  linuxkpi/include/linux/delay.h
  linuxkpi/include/linux/dev_printk.h
+ linuxkpi/include/linux/devcoredump.h
  linuxkpi/include/linux/devfreq.h
  linuxkpi/include/linux/device.h
  linuxkpi/include/linux/device/bus.h
@@ -104,13 +116,17 @@ Files-Included:
  linuxkpi/include/linux/device/driver.h
  linuxkpi/include/linux/dma-direct.h
  linuxkpi/include/linux/dma-direction.h
+ linuxkpi/include/linux/dma-map-ops.h
  linuxkpi/include/linux/dma-mapping.h
  linuxkpi/include/linux/dynamic_debug.h
  linuxkpi/include/linux/eventfd.h
  linuxkpi/include/linux/export.h
+ linuxkpi/include/linux/fault-inject.h
  linuxkpi/include/linux/fb.h
  linuxkpi/include/linux/fcntl.h
  linuxkpi/include/linux/file.h
+ linuxkpi/include/linux/firmware.h
+ linuxkpi/include/linux/firmware/qcom/qcom_scm.h
  linuxkpi/include/linux/fs.h
  linuxkpi/include/linux/fs_context.h
  linuxkpi/include/linux/fwnode.h
@@ -124,6 +140,7 @@ Files-Included:
  linuxkpi/include/linux/i2c.h
  linuxkpi/include/linux/idr.h
  linuxkpi/include/linux/init.h
+ linuxkpi/include/linux/interconnect.h
  linuxkpi/include/linux/interrupt.h
  linuxkpi/include/linux/io.h
  linuxkpi/include/linux/ioctl.h
@@ -139,6 +156,7 @@ Files-Included:
  linuxkpi/include/linux/kern_levels.h
  linuxkpi/include/linux/kernel.h
  linuxkpi/include/linux/kgdb.h
+ linuxkpi/include/linux/kmemleak.h
  linuxkpi/include/linux/kmod.h
  linuxkpi/include/linux/kmsg_dump.h
  linuxkpi/include/linux/kobject.h
@@ -164,6 +182,7 @@ Files-Included:
  linuxkpi/include/linux/nospec.h
  linuxkpi/include/linux/notifier.h
  linuxkpi/include/linux/numa.h
+ linuxkpi/include/linux/nvmem-consumer.h
  linuxkpi/include/linux/of.h
  linuxkpi/include/linux/of_address.h
  linuxkpi/include/linux/of_clk.h
@@ -181,6 +200,7 @@ Files-Included:
  linuxkpi/include/linux/platform_device.h
  linuxkpi/include/linux/pm.h
  linuxkpi/include/linux/pm_domain.h
+ linuxkpi/include/linux/pm_opp.h
  linuxkpi/include/linux/pm_runtime.h
  linuxkpi/include/linux/poll.h
  linuxkpi/include/linux/preempt.h
@@ -201,6 +221,7 @@ Files-Included:
  linuxkpi/include/linux/sched/clock.h
  linuxkpi/include/linux/sched/mm.h
  linuxkpi/include/linux/sched/signal.h
+ linuxkpi/include/linux/sched/task.h
  linuxkpi/include/linux/sched_stubs.h
  linuxkpi/include/linux/semaphore.h
  linuxkpi/include/linux/seq_buf.h
@@ -211,6 +232,10 @@ Files-Included:
  linuxkpi/include/linux/sizes.h
  linuxkpi/include/linux/slab.h
  linuxkpi/include/linux/smp.h
+ linuxkpi/include/linux/soc/qcom/llcc-qcom.h
+ linuxkpi/include/linux/soc/qcom/mdt_loader.h
+ linuxkpi/include/linux/soc/qcom/qcom_aoss.h
+ linuxkpi/include/linux/soc/qcom/ubwc.h
  linuxkpi/include/linux/spinlock.h
  linuxkpi/include/linux/spinlock_types.h
  linuxkpi/include/linux/srcu.h
@@ -238,23 +263,32 @@ Files-Included:
  linuxkpi/include/linux/workqueue_types.h
  linuxkpi/include/linux/ww_mutex.h
  linuxkpi/include/linux/xarray.h
+ linuxkpi/include/lkpi/adreno.h
+ linuxkpi/include/lkpi/adreno_maps.h
  linuxkpi/include/lkpi/config.h
  linuxkpi/include/lkpi/darwin.h
  linuxkpi/include/lkpi/drm_process.h
  linuxkpi/include/lkpi/file.h
  linuxkpi/include/lkpi/lkpi.h
  linuxkpi/include/lkpi/panfrost.h
+ linuxkpi/include/lkpi/pie_adreno.h
  linuxkpi/include/lkpi/pie_panfrost.h
  linuxkpi/include/lkpi/pie_prime.h
  linuxkpi/include/lkpi/prelude.h
  linuxkpi/include/lkpi/sleeplock.h
+ linuxkpi/include/soc/qcom/cmd-db.h
+ linuxkpi/include/soc/qcom/ocmem.h
+ linuxkpi/include/soc/qcom/tcs.h
  linuxkpi/include/trace/define_trace.h
+ linuxkpi/include/trace/events/gpu_mem.h
  linuxkpi/include/uapi/linux/eventpoll.h
  linuxkpi/include/uapi/linux/i2c.h
  linuxkpi/include/vdso/time64.h
  linuxkpi/include/video/cmdline.h
  linuxkpi/include/video/nomodeset.h
  linuxkpi/include/xen/xen.h
+ linuxkpi/lkpi_adreno.c
+ linuxkpi/lkpi_adreno_maps.c
  linuxkpi/lkpi_alloc.c
  linuxkpi/lkpi_clk.c
  linuxkpi/lkpi_console.c
@@ -269,6 +303,7 @@ Files-Included:
  linuxkpi/lkpi_lock.c
  linuxkpi/lkpi_misc.c
  linuxkpi/lkpi_of.c
+ linuxkpi/lkpi_opp.c
  linuxkpi/lkpi_panfrost.c
  linuxkpi/lkpi_panfrost_heap.c
  linuxkpi/lkpi_printk.c
@@ -364,6 +399,14 @@ Files-Included:
  patches/linux/0079-v3d-overflow-reuse.patch
  patches/linux/0080-v3d-stuck-core-interrupt.patch
  patches/linux/0081-vc4-clipped-fetch-bounds.patch
+ patches/linux/0088-panfrost-mt8189.patch
+ patches/linux/0089-msm-gpu-only.patch
+ patches/linux/0090-msm-checked-mappings.patch
+ patches/linux/0091-msm-job-failures.patch
+ patches/linux/0092-msm-failed-starts.patch
+ patches/linux/0093-msm-surface-pieces.patch
+ patches/linux/0094-msm-table-lifetime.patch
+ patches/linux/0095-panfrost-live-mappings.patch
  sources.mk
  tests/lkpi.c
  tests/selftest.h
@@ -408,6 +451,7 @@ Files-Included:
  third_party/linux/drivers/gpu/drm/drm_edid.c
  third_party/linux/drivers/gpu/drm/drm_eld.c
  third_party/linux/drivers/gpu/drm/drm_encoder.c
+ third_party/linux/drivers/gpu/drm/drm_exec.c
  third_party/linux/drivers/gpu/drm/drm_fb_dma_helper.c
  third_party/linux/drivers/gpu/drm/drm_file.c
  third_party/linux/drivers/gpu/drm/drm_format_helper.c
@@ -419,6 +463,7 @@ Files-Included:
  third_party/linux/drivers/gpu/drm/drm_gem_dma_helper.c
  third_party/linux/drivers/gpu/drm/drm_gem_framebuffer_helper.c
  third_party/linux/drivers/gpu/drm/drm_gem_shmem_helper.c
+ third_party/linux/drivers/gpu/drm/drm_gpuvm.c
  third_party/linux/drivers/gpu/drm/drm_internal.h
  third_party/linux/drivers/gpu/drm/drm_ioctl.c
  third_party/linux/drivers/gpu/drm/drm_kms_helper_common.c
@@ -445,6 +490,48 @@ Files-Included:
  third_party/linux/drivers/gpu/drm/drm_vblank_work.c
  third_party/linux/drivers/gpu/drm/drm_vma_manager.c
  third_party/linux/drivers/gpu/drm/drm_writeback.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_hfi.h
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/adreno_device.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+ third_party/linux/drivers/gpu/drm/msm/msm_drv.c
+ third_party/linux/drivers/gpu/drm/msm/msm_drv.h
+ third_party/linux/drivers/gpu/drm/msm/msm_fence.c
+ third_party/linux/drivers/gpu/drm/msm/msm_fence.h
+ third_party/linux/drivers/gpu/drm/msm/msm_gem.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gem.h
+ third_party/linux/drivers/gpu/drm/msm/msm_gem_prime.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gem_submit.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gem_vma.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu.h
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu_trace.h
+ third_party/linux/drivers/gpu/drm/msm/msm_io_utils.c
+ third_party/linux/drivers/gpu/drm/msm/msm_iommu.c
+ third_party/linux/drivers/gpu/drm/msm/msm_mmu.h
+ third_party/linux/drivers/gpu/drm/msm/msm_ringbuffer.c
+ third_party/linux/drivers/gpu/drm/msm/msm_ringbuffer.h
+ third_party/linux/drivers/gpu/drm/msm/msm_submitqueue.c
+ third_party/linux/drivers/gpu/drm/msm/msm_syncobj.c
+ third_party/linux/drivers/gpu/drm/msm/msm_syncobj.h
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_descriptors.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_enums.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_gmu.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_perfcntrs.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a7xx_enums.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a7xx_perfcntrs.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/adreno_common.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/freedreno_copyright.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/gen_header.py
  third_party/linux/drivers/gpu/drm/panfrost/panfrost_devfreq.h
  third_party/linux/drivers/gpu/drm/panfrost/panfrost_device.c
  third_party/linux/drivers/gpu/drm/panfrost/panfrost_device.h
@@ -646,6 +733,7 @@ Files-Included:
  third_party/linux/include/uapi/drm/drm.h
  third_party/linux/include/uapi/drm/drm_fourcc.h
  third_party/linux/include/uapi/drm/drm_mode.h
+ third_party/linux/include/uapi/drm/msm_drm.h
  third_party/linux/include/uapi/drm/panfrost_drm.h
  third_party/linux/include/uapi/drm/v3d_drm.h
  third_party/linux/include/uapi/drm/vc4_drm.h
@@ -686,6 +774,8 @@ Files: ACKNOWLEDGEMENTS.md
  Makefile
  README.md
  VENDOR.md
+ daemon/adreno_backend.c
+ daemon/bundle_adreno.c
  daemon/bundle_panfrost.c
  daemon/bundle_v3d.c
  daemon/bundle_vc4.c
@@ -704,6 +794,7 @@ Files: ACKNOWLEDGEMENTS.md
  debian/copyright
  debian/gbp.conf
  debian/lrc.config
+ debian/piegpu-adreno.files
  debian/piegpu-core.triggers
  debian/piegpu-panfrost.files
  debian/piegpu-v3d.files
@@ -731,7 +822,9 @@ Files: ACKNOWLEDGEMENTS.md
  include/gpud_registry.h
  include/gpud_timeline.h
  include/gpud_trace.h
+ include/piegpu_adreno.h
  include/piegpu_bundle.h
+ linuxkpi/darwin_adreno.c
  linuxkpi/darwin_base.c
  linuxkpi/darwin_iokit.c
  linuxkpi/include/asm/barrier.h
@@ -745,10 +838,14 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/asm/page.h
  linuxkpi/include/asm/processor.h
  linuxkpi/include/asm/types.h
+ linuxkpi/include/drm/display/drm_dsc.h
+ linuxkpi/include/generated/utsrelease.h
  linuxkpi/include/kunit/test-bug.h
  linuxkpi/include/kunit/visibility.h
+ linuxkpi/include/linux/adreno-smmu-priv.h
  linuxkpi/include/linux/anon_inodes.h
  linuxkpi/include/linux/aperture.h
+ linuxkpi/include/linux/ascii85.h
  linuxkpi/include/linux/atomic.h
  linuxkpi/include/linux/bitmap.h
  linuxkpi/include/linux/bitops.h
@@ -761,17 +858,20 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/cc_platform.h
  linuxkpi/include/linux/cec.h
  linuxkpi/include/linux/cgroup_dmem.h
+ linuxkpi/include/linux/circ_buf.h
  linuxkpi/include/linux/clk-provider.h
  linuxkpi/include/linux/clk.h
  linuxkpi/include/linux/compiler.h
  linuxkpi/include/linux/compiler_attributes.h
  linuxkpi/include/linux/compiler_types.h
  linuxkpi/include/linux/completion.h
+ linuxkpi/include/linux/cpufreq.h
  linuxkpi/include/linux/cpumask.h
  linuxkpi/include/linux/dcache.h
  linuxkpi/include/linux/debugfs.h
  linuxkpi/include/linux/delay.h
  linuxkpi/include/linux/dev_printk.h
+ linuxkpi/include/linux/devcoredump.h
  linuxkpi/include/linux/devfreq.h
  linuxkpi/include/linux/device.h
  linuxkpi/include/linux/device/bus.h
@@ -780,13 +880,17 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/device/driver.h
  linuxkpi/include/linux/dma-direct.h
  linuxkpi/include/linux/dma-direction.h
+ linuxkpi/include/linux/dma-map-ops.h
  linuxkpi/include/linux/dma-mapping.h
  linuxkpi/include/linux/dynamic_debug.h
  linuxkpi/include/linux/eventfd.h
  linuxkpi/include/linux/export.h
+ linuxkpi/include/linux/fault-inject.h
  linuxkpi/include/linux/fb.h
  linuxkpi/include/linux/fcntl.h
  linuxkpi/include/linux/file.h
+ linuxkpi/include/linux/firmware.h
+ linuxkpi/include/linux/firmware/qcom/qcom_scm.h
  linuxkpi/include/linux/fs.h
  linuxkpi/include/linux/fs_context.h
  linuxkpi/include/linux/fwnode.h
@@ -800,6 +904,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/i2c.h
  linuxkpi/include/linux/idr.h
  linuxkpi/include/linux/init.h
+ linuxkpi/include/linux/interconnect.h
  linuxkpi/include/linux/interrupt.h
  linuxkpi/include/linux/io.h
  linuxkpi/include/linux/ioctl.h
@@ -815,6 +920,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/kern_levels.h
  linuxkpi/include/linux/kernel.h
  linuxkpi/include/linux/kgdb.h
+ linuxkpi/include/linux/kmemleak.h
  linuxkpi/include/linux/kmod.h
  linuxkpi/include/linux/kmsg_dump.h
  linuxkpi/include/linux/kobject.h
@@ -840,6 +946,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/nospec.h
  linuxkpi/include/linux/notifier.h
  linuxkpi/include/linux/numa.h
+ linuxkpi/include/linux/nvmem-consumer.h
  linuxkpi/include/linux/of.h
  linuxkpi/include/linux/of_address.h
  linuxkpi/include/linux/of_clk.h
@@ -857,6 +964,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/platform_device.h
  linuxkpi/include/linux/pm.h
  linuxkpi/include/linux/pm_domain.h
+ linuxkpi/include/linux/pm_opp.h
  linuxkpi/include/linux/pm_runtime.h
  linuxkpi/include/linux/poll.h
  linuxkpi/include/linux/preempt.h
@@ -877,6 +985,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/sched/clock.h
  linuxkpi/include/linux/sched/mm.h
  linuxkpi/include/linux/sched/signal.h
+ linuxkpi/include/linux/sched/task.h
  linuxkpi/include/linux/sched_stubs.h
  linuxkpi/include/linux/semaphore.h
  linuxkpi/include/linux/seq_buf.h
@@ -887,6 +996,10 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/sizes.h
  linuxkpi/include/linux/slab.h
  linuxkpi/include/linux/smp.h
+ linuxkpi/include/linux/soc/qcom/llcc-qcom.h
+ linuxkpi/include/linux/soc/qcom/mdt_loader.h
+ linuxkpi/include/linux/soc/qcom/qcom_aoss.h
+ linuxkpi/include/linux/soc/qcom/ubwc.h
  linuxkpi/include/linux/spinlock.h
  linuxkpi/include/linux/spinlock_types.h
  linuxkpi/include/linux/srcu.h
@@ -914,23 +1027,32 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/include/linux/workqueue_types.h
  linuxkpi/include/linux/ww_mutex.h
  linuxkpi/include/linux/xarray.h
+ linuxkpi/include/lkpi/adreno.h
+ linuxkpi/include/lkpi/adreno_maps.h
  linuxkpi/include/lkpi/config.h
  linuxkpi/include/lkpi/darwin.h
  linuxkpi/include/lkpi/drm_process.h
  linuxkpi/include/lkpi/file.h
  linuxkpi/include/lkpi/lkpi.h
  linuxkpi/include/lkpi/panfrost.h
+ linuxkpi/include/lkpi/pie_adreno.h
  linuxkpi/include/lkpi/pie_panfrost.h
  linuxkpi/include/lkpi/pie_prime.h
  linuxkpi/include/lkpi/prelude.h
  linuxkpi/include/lkpi/sleeplock.h
+ linuxkpi/include/soc/qcom/cmd-db.h
+ linuxkpi/include/soc/qcom/ocmem.h
+ linuxkpi/include/soc/qcom/tcs.h
  linuxkpi/include/trace/define_trace.h
+ linuxkpi/include/trace/events/gpu_mem.h
  linuxkpi/include/uapi/linux/eventpoll.h
  linuxkpi/include/uapi/linux/i2c.h
  linuxkpi/include/vdso/time64.h
  linuxkpi/include/video/cmdline.h
  linuxkpi/include/video/nomodeset.h
  linuxkpi/include/xen/xen.h
+ linuxkpi/lkpi_adreno.c
+ linuxkpi/lkpi_adreno_maps.c
  linuxkpi/lkpi_alloc.c
  linuxkpi/lkpi_clk.c
  linuxkpi/lkpi_console.c
@@ -945,6 +1067,7 @@ Files: ACKNOWLEDGEMENTS.md
  linuxkpi/lkpi_lock.c
  linuxkpi/lkpi_misc.c
  linuxkpi/lkpi_of.c
+ linuxkpi/lkpi_opp.c
  linuxkpi/lkpi_panfrost.c
  linuxkpi/lkpi_panfrost_heap.c
  linuxkpi/lkpi_printk.c
@@ -974,6 +1097,10 @@ Files: patches/linux/0001-simpledrm-dma-helpers.patch
 Copyright: 2026 The Blueberry Pie OS Authors
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0093-msm-surface-pieces.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0018-vc4-console-handoff.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2014-2015 Broadcom / 2015 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
@@ -982,9 +1109,17 @@ Files: patches/linux/0002-vc4-hdmi-no-audio-no-cec.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2015 Broadcom / 2014 The Linux Foundation.
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0094-msm-table-lifetime.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2013 Red Hat / 2017-2019 The Linux Foundation.
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0055-cached-private-page-tables.patch
  patches/linux/0076-panfrost-table-cleaning.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2014 ARM Limited
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0090-msm-checked-mappings.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2014 The Linux Foundation. / 2013 Red Hat
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0010-vc4-unbind-shutdown-first.patch
@@ -1034,6 +1169,18 @@ Files: patches/linux/0012-vc4-txp-writeback.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2015 Broadcom / 2018 Broadcom
 License: BSD-2-Clause AND GPL-2.0-only
 
+Files: patches/linux/0091-msm-job-failures.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2017-2019 The Linux Foundation. / 2013 Red Hat
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0089-msm-gpu-only.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2017-2019 The Linux Foundation. / 2014, 2017 The Linux Foundation. / 2014 The Linux Foundation. / 2013 Red Hat / 2013-2014 Red Hat / 2016-2018, 2020-2021 The Linux Foundation.
+License: BSD-2-Clause AND GPL-2.0-only
+
+Files: patches/linux/0092-msm-failed-starts.patch
+Copyright: 2026 The Blueberry Pie OS Authors / 2017-2019 The Linux Foundation. / 2017 The Linux Foundation. / 2014, 2017 The Linux Foundation. / 2013 Red Hat / 2013-2014 Red Hat / 2014 The Linux Foundation. / 2016-2018, 2020-2021 The Linux Foundation.
+License: BSD-2-Clause AND GPL-2.0-only
+
 Files: patches/linux/0065-panfrost-checked-table-publication.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Collabora ltd. / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org>
 License: BSD-2-Clause AND GPL-2.0-only
@@ -1045,6 +1192,7 @@ License: BSD-2-Clause AND GPL-2.0-only
 Files: patches/linux/0056-panfrost-imports-and-heaps.patch
  patches/linux/0061-panfrost-session-page-tables.patch
  patches/linux/0064-panfrost-session-error-publication.patch
+ patches/linux/0095-panfrost-live-mappings.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd, Rob Herring <robh@kernel.org>
 License: BSD-2-Clause AND GPL-2.0-only
 
@@ -1059,6 +1207,7 @@ Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd, Rob Herring <ro
 License: BSD-2-Clause AND GPL-2.0-only
 
 Files: patches/linux/0058-panfrost-process-device.patch
+ patches/linux/0088-panfrost-mt8189.patch
 Copyright: 2026 The Blueberry Pie OS Authors / 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> / 2019 Collabora ltd. / 2018 Marty E. Plummer <hanetzer@startmail.com>
 License: BSD-2-Clause AND GPL-2.0-only
 
@@ -1241,6 +1390,24 @@ Files: third_party/linux/include/video/display_timing.h
 Copyright: 2012 Steffen Trumtrar <s.trumtrar@pengutronix.de>
 License: GPL-2.0-only
 
+Files: third_party/linux/drivers/gpu/drm/msm/msm_gem.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gem.h
+ third_party/linux/drivers/gpu/drm/msm/msm_gem_prime.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gem_submit.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu.c
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu.h
+ third_party/linux/drivers/gpu/drm/msm/msm_iommu.c
+ third_party/linux/drivers/gpu/drm/msm/msm_mmu.h
+ third_party/linux/drivers/gpu/drm/msm/msm_ringbuffer.c
+ third_party/linux/drivers/gpu/drm/msm/msm_ringbuffer.h
+Copyright: 2013 Red Hat
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+Copyright: 2013 Red Hat
+ 2014 The Linux Foundation.
+License: GPL-2.0-only
+
 Files: third_party/linux/drivers/gpu/drm/vc4/vc4_hdmi.c
  third_party/linux/drivers/gpu/drm/vc4/vc4_hdmi_phy.c
 Copyright: 2013 Red Hat
@@ -1248,9 +1415,25 @@ Copyright: 2013 Red Hat
  2015 Broadcom
 License: GPL-2.0-only
 
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+Copyright: 2013 Red Hat
+ 2014,2017, 2019 The Linux Foundation.
+License: GPL-2.0-only
+
 Files: third_party/linux/drivers/gpu/drm/vc4/vc4_drv.c
 Copyright: 2013 Red Hat
  2014-2015 Broadcom
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/adreno_device.c
+Copyright: 2013-2014 Red Hat
+ 2014,2017 The Linux Foundation.
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/msm_fence.c
+ third_party/linux/drivers/gpu/drm/msm/msm_fence.h
+Copyright: 2013-2016 Red Hat
 License: GPL-2.0-only
 
 Files: third_party/linux/drivers/iommu/io-pgtable-arm.c
@@ -1285,6 +1468,40 @@ Copyright: 2016 Advanced Micro Devices, Inc.
  2016 Collabora Ltd
 License: GPL-2.0-only
 
+Files: third_party/linux/drivers/gpu/drm/msm/msm_gem_vma.c
+Copyright: 2016 Red Hat
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/msm_drv.c
+ third_party/linux/drivers/gpu/drm/msm/msm_io_utils.c
+Copyright: 2016-2018, 2020-2021 The Linux Foundation.
+ 2013 Red Hat
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/msm_drv.h
+Copyright: 2016-2018, The Linux Foundation.
+ 2013 Red Hat
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_hfi.h
+ third_party/linux/drivers/gpu/drm/msm/msm_submitqueue.c
+Copyright: 2017 The Linux Foundation.
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+Copyright: 2017, 2019 The Linux Foundation.
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+Copyright: 2017-2018 The Linux Foundation.
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+ third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+Copyright: 2017-2019 The Linux Foundation.
+License: GPL-2.0-only
+
 Files: third_party/linux/drivers/dma-buf/dma-fence-chain.c
  third_party/linux/include/linux/dma-fence-chain.h
 Copyright: 2018 Advanced Micro Devices, Inc.
@@ -1296,6 +1513,12 @@ License: GPL-2.0-only
 
 Files: third_party/linux/drivers/gpu/drm/drm_gem_shmem_helper.c
 Copyright: 2018 Noralf Trønnes
+License: GPL-2.0-only
+
+Files: third_party/linux/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+Copyright: 2018, The Linux Foundation.
+ 2023 Collabora, Ltd.
+ 2024 Valve Corporation
 License: GPL-2.0-only
 
 Files: third_party/linux/drivers/gpu/drm/panfrost/panfrost_perfcnt.h
@@ -1349,6 +1572,11 @@ Copyright: 2019 Linaro, Ltd., Rob Herring <robh@kernel.org>
  2018 Marty E. Plummer <hanetzer@startmail.com>
 License: GPL-2.0-only
 
+Files: third_party/linux/drivers/gpu/drm/msm/msm_syncobj.c
+ third_party/linux/drivers/gpu/drm/msm/msm_syncobj.h
+Copyright: 2020 Google, Inc
+License: GPL-2.0-only
+
 Files: third_party/linux/drivers/gpu/drm/drm_managed.c
 Copyright: 2020 Intel
 License: GPL-2.0-only
@@ -1376,6 +1604,7 @@ License: GPL-2.0-only
 
 Files: third_party/linux/drivers/base/component.c
  third_party/linux/drivers/gpu/drm/drm_trace.h
+ third_party/linux/drivers/gpu/drm/msm/msm_gpu_trace.h
  third_party/linux/drivers/gpu/drm/sysfb/drm_sysfb.c
  third_party/linux/drivers/gpu/drm/sysfb/drm_sysfb_helper.h
  third_party/linux/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
@@ -1453,7 +1682,8 @@ Files: third_party/linux/drivers/gpu/drm/drm_damage_helper.c
 Copyright: 2018 VMware, Inc., Palo Alto, CA., USA
 License: GPL-2.0-only OR MIT
 
-Files: third_party/linux/include/drm/drm_gpuvm.h
+Files: third_party/linux/drivers/gpu/drm/drm_gpuvm.c
+ third_party/linux/include/drm/drm_gpuvm.h
 Copyright: 2022 Red Hat.
 License: GPL-2.0-only OR MIT
 
@@ -1462,7 +1692,8 @@ Copyright: 2024 Intel
  2024 Red Hat
 License: GPL-2.0-only OR MIT
 
-Files: third_party/linux/drivers/gpu/drm/drm_format_internal.h
+Files: third_party/linux/drivers/gpu/drm/drm_exec.c
+ third_party/linux/drivers/gpu/drm/drm_format_internal.h
  third_party/linux/include/drm/drm_client.h
  third_party/linux/include/drm/drm_client_event.h
  third_party/linux/include/drm/drm_exec.h
@@ -2291,6 +2522,65 @@ License: MIT
  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
 
+Files: third_party/linux/include/uapi/drm/msm_drm.h
+Copyright: 2013 Red Hat
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+Files: third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_descriptors.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_enums.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_gmu.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a6xx_perfcntrs.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a7xx_enums.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/a7xx_perfcntrs.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/adreno_common.xml
+ third_party/linux/drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml
+Copyright: 2013 Rob Clark <robdclark@gmail.com>
+ 2013 Ilia Mirkin <imirkin@alum.mit.edu>
+License: MIT
+
+Files: third_party/linux/drivers/gpu/drm/msm/registers/freedreno_copyright.xml
+Copyright: 2013 Rob Clark <robdclark@gmail.com>
+ 2013 Ilia Mirkin <imirkin@alum.mit.edu>
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining
+ a copy of this software and associated documentation files (the
+ "Software"), to deal in the Software without restriction, including
+ without limitation the rights to use, copy, modify, merge, publish,
+ distribute, sublicense, and/or sell copies of the Software, and to
+ permit persons to whom the Software is furnished to do so, subject to
+ the following conditions:
+ .
+ The above copyright notice and this permission notice (including the
+ next paragraph) shall be included in all copies or substantial
+ portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ IN NO EVENT SHALL THE COPYRIGHT OWNER(S) AND/OR ITS SUPPLIERS BE
+ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 Files: third_party/linux/drivers/gpu/drm/drm_atomic_helper.c
  third_party/linux/include/drm/drm_atomic.h
  third_party/linux/include/drm/drm_atomic_helper.h
@@ -2838,6 +3128,10 @@ License: MIT
 Files: third_party/linux/drivers/gpu/drm/drm_self_refresh_helper.c
  third_party/linux/include/drm/drm_self_refresh_helper.h
 Copyright: 2019 Google, Inc.
+License: MIT
+
+Files: third_party/linux/drivers/gpu/drm/msm/registers/gen_header.py
+Copyright: 2019-2024 Google, Inc.
 License: MIT
 
 Files: third_party/linux/include/drm/drm_privacy_screen_consumer.h

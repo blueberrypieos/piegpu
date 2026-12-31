@@ -31,6 +31,7 @@ void gpud_preserve_scanout_set(int kept);
 #define PIEGPU_USER_PANFROST 4U
 #define PIEGPU_USER_DISPLAY 8U
 #define PIEGPU_USER_COMMAND 16U
+#define PIEGPU_USER_ADRENO 64U
 int piegpu_runtime_start(unsigned int user);
 int piegpu_runtime_stop(unsigned int user);
 int piegpu_graphics_start(unsigned int user);
@@ -69,6 +70,9 @@ int gpud_vc4_hvs_irq_stats(void *device, struct gpud_hvs_irqs *stats);
 #define GPUD_GPU_RECLAIM_ATTEMPTS 3U
 #define GPUD_PANFROST_IDLE_MS 1000
 #define GPUD_PANFROST_STOP_DRAIN_MS 1000
+#define GPUD_ADRENO_IDLE_MS 500
+#define GPUD_ADRENO_STOP_DRAIN_MS 2000
+#define GPUD_ADRENO_PARK_MS 5
 static inline unsigned long long gpud_v3d_maintenance_due(int scan,int powered,int stay_powered,int idle_armed,
     unsigned long long idle_since,unsigned long long now)
 {

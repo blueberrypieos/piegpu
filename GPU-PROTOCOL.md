@@ -10,7 +10,7 @@ Clients are trusted because native GPU memory is shared across admitted sessions
 Display and GPU services start independently and share the death registry.
 
 One session core owns buffers, timelines, jobs, waits and accounting.
-The selected V3D or Panfrost adapter supplies start, stop, open, close, import,
+The selected V3D, Panfrost or Adreno adapter supplies start, stop, open, close, import,
 submit, parameter and heap operations. The daemon adds no request copy or RPC
 at this boundary. Native command validation and relocation use the received
 worker request. Completion reports each job result once.
@@ -69,6 +69,13 @@ A job-chain address must lie within a declared ordinary BO. A sparse heap
 uses NOEXEC and ALLOC_ON_FAULT. Its backing grows in 2 MiB chunks.
 Page-table pools grow in 16 KiB chunks of four 4 KiB tables.
 Mapping exhaustion fails that session. Other sessions retain their contexts.
+
+`GET_BACKEND` names the Adreno driver `piegpu-adreno`.
+Its private calls are in `include/piegpu_adreno.h`.
+`IMPORT_SURFACE` accepts no flags and returns the GPU address.
+Each command names its own buffer. A submission can have up to 1024 commands.
+A released buffer stays mapped until its jobs finish.
+The GPU runs at the lowest speed in its device tree and sleeps after 500 ms idle.
 
 Each submission may carry eight input and eight output timeline points.
 Input points must already be reached or promised. A job waits for its inputs

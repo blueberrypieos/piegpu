@@ -132,6 +132,10 @@ void piegpu_gpu_use(const struct gpud_gpu_driver_ops *ops)
 {
     selected=ops; selected_kind=GPUD_GPU_DRIVER_PANFROST;
 }
+void piegpu_gpu_use_adreno(const struct gpud_gpu_driver_ops *ops)
+{
+    selected=ops; selected_kind=GPUD_GPU_DRIVER_VENDOR;
+}
 unsigned int gpud_gpu_session_count(void) { return users; }
 int lkpi_rpi_pm_init(void);
 void lkpi_rpi_pm_fini(void);
@@ -1086,7 +1090,8 @@ static int gpu_call(void *handle,struct gpud_gpu_call *call,const struct gpud_gp
         (call->opcode>=GPUD_GPU_SUBMIT_CL && call->opcode<=GPUD_GPU_SUBMIT_CPU)) reclaim_scan=1;
     reply->args=call->args;
     if (call->bo_count>GPUD_GPU_MAX_BOS || call->blob_size>GPUD_GPU_MAX_BLOB) return -E2BIG;
-    if ((call->opcode>=GPUD_GPU_SUBMIT_CL && call->opcode<=GPUD_GPU_SUBMIT_CPU) || call->opcode==GPUD_GPU_PANFROST_SUBMIT)
+    if ((call->opcode>=GPUD_GPU_SUBMIT_CL && call->opcode<=GPUD_GPU_SUBMIT_CPU) || call->opcode==GPUD_GPU_PANFROST_SUBMIT ||
+        (driver_ops()->submit_opcode && call->opcode==driver_ops()->submit_opcode))
         return submit(s,call,timeline_ports,reply);
     switch (call->opcode) {
     case GPUD_GPU_GET_PARAM:
@@ -1096,7 +1101,7 @@ static int gpu_call(void *handle,struct gpud_gpu_call *call,const struct gpud_gp
         struct gpu_bo *bo=find_bo(s,call->args.wait.handle);
         if (!bo) return -ENOENT;
         struct drm_gem_close close={.handle=bo->handle};
-        int error=call_ioctl(s,DRM_IOCTL_GEM_CLOSE,&close);
+        int error=driver_ops()->release?driver_ops()->release(s,bo):call_ioctl(s,DRM_IOCTL_GEM_CLOSE,&close);
         if (!error) {
             if (!bo->heap) s->bytes-=bo->size;
             bo_remove(&s->bos,bo);

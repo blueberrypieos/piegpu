@@ -3,7 +3,7 @@ Section: admin
 Priority: optional
 Maintainer: Maxwell <maxwell@blueberrypieos.com>
 Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
- piedisplay-dev (>= 8), piegfx-dev (>= 1), patch, python3
+ piedisplay-dev (>= 10), piegfx-dev (>= 8), patch, python3
 Standards-Version: 4.7.3
 Homepage: https://github.com/blueberrypieos/piegpu
 Vcs-Git: https://github.com/blueberrypieos/piegpu.git
@@ -38,3 +38,11 @@ Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 8), pie-gpud-driver-a
 Description: Panfrost GPU driver for pie-gpud
  A driver bundle that runs GPU jobs on Mali GPUs in pie-gpud. Mali uses
  verified kernel power and clock resources.
+
+Package: piegpu-adreno
+Architecture: darwin-arm64
+Depends: piegpu-core (= ${binary:Version}), piedisplay (>= 10), pie-gpud-driver-abi-1,
+ pie-firmware-a650 (>= 20261019+ds1-1), pie-firmware-a650 (<< 20261019+ds2~)
+Description: Adreno GPU driver for pie-gpud
+ A driver bundle that runs GPU jobs on the Adreno 650 of the SM8250.
+ It needs the GPU firmware and the Adreno target of PIEGfx.

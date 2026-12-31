@@ -1,0 +1,27 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Add the Mali-G57 MC2 of the MediaTek MT8189
+ Use the MT8370 settings for two cores and AArch64 page tables.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-23
+
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-12-06: Propagate power failures and preserve runtime retirement (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-06: Bind the session budget before allocating page tables (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Remove a device whose power is off while it stays off (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Add the Mali-G57 of the MT8189 (GPL-2.0 section 2(a)). */
+ 
+ #ifdef CONFIG_ARM_ARCH_TIMER
+ #include <asm/arch_timer.h>
+@@ -952,6 +953,7 @@
+ 	{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },
+ 	{ .compatible = "mediatek,mt8188-mali", .data = &mediatek_mt8188_data },
+ 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
++	{ .compatible = "mediatek,mt8189-mali", .data = &mediatek_mt8370_data },
+ 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
+ 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &allwinner_h616_data },
+ 	{}

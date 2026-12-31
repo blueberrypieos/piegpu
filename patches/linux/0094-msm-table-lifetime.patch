@@ -1,0 +1,434 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Keep page tables for as long as the GPU can walk them.
+ The SMMU was given the first session's table, and got it back at each power
+ up even after that session had closed. The table of the last job's session
+ also stayed in use after a close. Start with an empty table instead, and hold
+ each session's table until a later switch has run or the power is off.
+ Free finished jobs at each stop, so that their tables go back to the pool.
+ Keep the page tables until the GPU has left them or is off.
+ End the hang timer, the interrupt and the worker before the rings go.
+ Stop within the time that is given.
+ No job starts after a power off or a flush that failed.
+ The check is made again right before the ring is written.
+ After a power off that ends the use of the GPU, no register is touched and
+ the power stays off.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -6,6 +6,7 @@
+ /* Modified 2026-12-31: Free the power controller's table when its address space gets no memory (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: End the start without a complete speed table (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Report each failed step of the start and empty the message queues (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Touch no register after a power off that ends the use of the GPU (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+@@ -23,6 +24,9 @@
+ #include "msm_gem.h"
+ #include "msm_gpu_trace.h"
+ #include "msm_mmu.h"
++#if defined(PIEDRM)
++#include <lkpi/adreno.h>
++#endif
+ 
+ static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
+ {
+@@ -1303,6 +1307,12 @@
+ 
+ 	if (!pm_runtime_active(gmu->dev))
+ 		return 0;
++#if defined(PIEDRM)
++	if (!lkpi_adreno_powered()) {
++		clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
++		return 0;
++	}
++#endif
+ 
+ 	/*
+ 	 * Force the GMU off if we detected a hang, otherwise try to shut it
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -7,10 +7,16 @@
+ /* Modified 2026-12-31: Free a session's table when its address space gets no memory (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Note the last job that is in the ring (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Use the first ring until the first start has set one (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Keep the tables that the GPU may still walk (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the worker before the rings go (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Touch no register after a power off that ends the use of the GPU (GPL-2.0 section 2(a)). */
+ 
+ 
+ #include "msm_gem.h"
+ #include "msm_mmu.h"
++#if defined(PIEDRM)
++#include <lkpi/adreno.h>
++#endif
+ #include "msm_gpu_trace.h"
+ #include "a6xx_gpu.h"
+ #include "a6xx_gmu.xml.h"
+@@ -20,6 +26,9 @@
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/pm_domain.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
++#if defined(PIEDRM)
++#include <lkpi/pie_adreno.h>
++#endif
+ 
+ #define GPU_PAS_ID 13
+ 
+@@ -282,6 +291,10 @@
+ 	OUT_RING(ring, lower_32_bits(ttbr));
+ 	OUT_RING(ring, upper_32_bits(ttbr));
+ 	OUT_RING(ring, ctx->seqno);
++
++#if defined(PIEDRM)
++	pie_adreno_table_used(vm, submit->seqno);
++#endif
+ 
+ 	/*
+ 	 * Sync both threads after switching pagetables and enable BR only
+@@ -1567,7 +1580,11 @@
+ 
+ 	adreno_dump_info(gpu);
+ 
++#if defined(PIEDRM)
++	if (lkpi_adreno_powered() && a6xx_gmu_gx_is_on(&a6xx_gpu->gmu)) {
++#else
+ 	if (a6xx_gmu_gx_is_on(&a6xx_gpu->gmu)) {
++#endif
+ 		/* Sometimes crashstate capture is skipped, so SQE should be halted here again */
+ 		gpu_write(gpu, REG_A6XX_CP_SQE_CNTL, 3);
+ 
+@@ -2303,6 +2320,10 @@
+ 		for (i = 0; i < gpu->nr_rings; i++)
+ 			a6xx_gpu->shadow[i] = 0;
+ 
++#if defined(PIEDRM)
++	pie_adreno_tables_drop(NULL);
++#endif
++
+ 	gpu->suspend_count++;
+ 
+ 	return 0;
+@@ -2377,6 +2398,9 @@
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+ 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+ 
++#if defined(PIEDRM)
++	pie_adreno_work_end(gpu);
++#endif
+ 	if (a6xx_gpu->sqe_bo) {
+ 		msm_gem_unpin_iova(a6xx_gpu->sqe_bo, gpu->vm);
+ 		drm_gem_object_put(a6xx_gpu->sqe_bo);
+--- a/drivers/gpu/drm/msm/msm_gem.h
++++ b/drivers/gpu/drm/msm/msm_gem.h
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Track the tables that the GPU may still walk (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __MSM_GEM_H__
+ #define __MSM_GEM_H__
+@@ -109,6 +110,12 @@
+ 
+ 	/** @mmu_lock: Protects access to the mmu */
+ 	struct mutex mmu_lock;
++
++#if defined(PIEDRM)
++	struct list_head in_use;
++
++	uint32_t in_use_since;
++#endif
+ 
+ 	/**
+ 	 * @pid: For address spaces associated with a specific process, this
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -9,12 +9,18 @@
+ /* Modified 2026-12-31: Write a job again only with room in the ring (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Recover only from the hang that was found (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Check for hangs again after a restart (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Let go of page tables that the GPU has left (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the worker before the rings go (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Touch no register after a power off that ends the use of the GPU (GPL-2.0 section 2(a)). */
+ 
+ #include "drm/drm_drv.h"
+ 
+ #include "msm_gpu.h"
+ #include "msm_gem.h"
+ #include "msm_mmu.h"
++#if defined(PIEDRM)
++#include <lkpi/adreno.h>
++#endif
+ #include "msm_fence.h"
+ #include "msm_gpu_trace.h"
+ //#include "adreno/adreno_gpu.h"
+@@ -680,6 +686,10 @@
+ 
+ 	if (!gpu->funcs->progress)
+ 		return false;
++#if defined(PIEDRM)
++	if (!lkpi_adreno_powered())
++		return false;
++#endif
+ 
+ 	if (!gpu->funcs->progress(gpu, ring))
+ 		return false;
+@@ -915,6 +925,9 @@
+ 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, retire_work);
+ 
+ 	retire_submits(gpu);
++#if defined(PIEDRM)
++	pie_adreno_tables_drop(gpu->rb[0]);
++#endif
+ }
+ 
+ /* call from irq handler to schedule work to retire bo's */
+@@ -1188,6 +1201,10 @@
+ 
+ 	DBG("%s", gpu->name);
+ 
++#if defined(PIEDRM)
++	pie_adreno_work_end(gpu);
++	pie_adreno_tables_drop(NULL);
++#endif
+ 	for (i = 0; i < ARRAY_SIZE(gpu->rb); i++) {
+ 		msm_ringbuffer_destroy(gpu->rb[i]);
+ 		gpu->rb[i] = NULL;
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -7,6 +7,8 @@
+ /* Modified 2026-12-31: Count the memory that a session's table maps (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Know the parent of a session's table before its first flush (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Go on with the next page when one page of a range is not mapped (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Give the SMMU an empty table to start with, as the first session can close before the others (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Keep the empty table until the GPU has left it or is off (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/adreno-smmu-priv.h>
+ #include <linux/io-pgtable.h>
+@@ -24,6 +26,9 @@
+ 	struct mutex init_lock;  /* protects pagetables counter and prr_page */
+ 	int pagetables;
+ 	struct page *prr_page;
++#if defined(PIEDRM)
++	struct io_pgtable_ops *empty;
++#endif
+ 
+ 	struct kmem_cache *pt_cache;
+ };
+@@ -255,6 +260,18 @@
+ 	return 0;
+ }
+ 
++#if defined(PIEDRM)
++static void empty_table_free(struct msm_iommu *iommu, struct adreno_smmu_priv *adreno_smmu)
++{
++	if (!iommu->empty)
++		return;
++	if (adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, NULL) && lkpi_adreno_powered())
++		return;
++	free_io_pgtable_ops(iommu->empty);
++	iommu->empty = NULL;
++}
++#endif
++
+ static void msm_iommu_pagetable_destroy(struct msm_mmu *mmu)
+ {
+ 	struct msm_iommu_pagetable *pagetable = to_pagetable(mmu);
+@@ -268,7 +285,11 @@
+ 	 */
+ 	mutex_lock(&iommu->init_lock);
+ 	if (--iommu->pagetables == 0) {
++#if defined(PIEDRM)
++		empty_table_free(iommu, adreno_smmu);
++#else
+ 		adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, NULL);
++#endif
+ 
+ 		if (adreno_smmu->set_prr_bit) {
+ 			adreno_smmu->set_prr_bit(adreno_smmu->cookie, false);
+@@ -639,8 +660,22 @@
+ 	 */
+ 	mutex_lock(&iommu->init_lock);
+ 	if (iommu->pagetables++ == 0) {
++#if defined(PIEDRM)
++		struct io_pgtable_cfg empty_cfg = *ttbr1_cfg;
++
++		empty_cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
++		if (!iommu->empty)
++			iommu->empty = alloc_io_pgtable_ops(ARM_64_LPAE_S1, &empty_cfg,
++							    (void *)adreno_smmu->cookie);
++		ret = iommu->empty ? adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie,
++			&io_pgtable_ops_to_pgtable(iommu->empty)->cfg) : -ENOMEM;
++#else
+ 		ret = adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, &ttbr0_cfg);
++#endif
+ 		if (ret) {
++#if defined(PIEDRM)
++			empty_table_free(iommu, adreno_smmu);
++#endif
+ 			iommu->pagetables--;
+ 			mutex_unlock(&iommu->init_lock);
+ 			free_io_pgtable_ops(pagetable->pgtbl_ops);
+@@ -734,6 +769,11 @@
+ {
+ 	struct msm_iommu *iommu = to_msm_iommu(mmu);
+ 
++#if defined(PIEDRM)
++	empty_table_free(iommu, dev_get_drvdata(mmu->dev));
++	if (iommu->empty)
++		return;
++#endif
+ 	iommu_detach_device(iommu->domain, mmu->dev);
+ }
+ 
+--- a/drivers/gpu/drm/msm/pie_adreno.c
++++ b/drivers/gpu/drm/msm/pie_adreno.c
+@@ -9,6 +9,12 @@
+ /* Modified 2026-12-31: Turn the power off at once when the GPU does not start for a job (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Take note of a fault without a job before the next job (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Start the GPU anew after a fault that ended no job (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Hold page tables until the GPU switches or stops (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Free finished jobs and their page tables before the driver stops (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Keep the page tables when the power off fails (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the hang timer and the worker before the rings go (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Stop within the time that is given (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Start no job after a power off or a flush that failed (GPL-2.0 section 2(a)). */
+ #include <linux/dma-buf.h>
+ #include <linux/kthread.h>
+ #include <linux/pm_runtime.h>
+@@ -88,9 +94,51 @@
+ 		WRITE_ONCE(gpu->restart, true);
+ }
+ 
++static LIST_HEAD(tables);
++static DEFINE_SPINLOCK(tables_lock);
++
++void pie_adreno_table_used(struct drm_gpuvm *vm, u32 job)
++{
++	struct msm_gem_vm *table = to_msm_vm(vm);
++	unsigned long flags;
++	spin_lock_irqsave(&tables_lock, flags);
++	table->in_use_since = job;
++	if (table->in_use.next) {
++		list_move_tail(&table->in_use, &tables);
++	} else {
++		drm_gpuvm_get(vm);
++		list_add_tail(&table->in_use, &tables);
++	}
++	spin_unlock_irqrestore(&tables_lock, flags);
++}
++void pie_adreno_tables_drop(struct msm_ringbuffer *ring)
++{
++	if (lkpi_adreno_powered() && (!ring || gpud_gpu_retirement_error()))
++		return;
++	for (;;) {
++		struct msm_gem_vm *table = NULL;
++		unsigned long flags;
++		spin_lock_irqsave(&tables_lock, flags);
++		if (!list_empty(&tables)) {
++			table = list_first_entry(&tables, struct msm_gem_vm, in_use);
++			if (ring && (list_is_last(&table->in_use, &tables) ||
++			    !msm_fence_completed(ring->fctx, list_next_entry(table, in_use)->in_use_since)))
++				table = NULL;
++		}
++		if (table) {
++			list_del(&table->in_use);
++			table->in_use.next = NULL;
++		}
++		spin_unlock_irqrestore(&tables_lock, flags);
++		if (!table)
++			return;
++		drm_gpuvm_put(&table->base);
++	}
++}
++
+ int pie_adreno_job_begin(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ {
+-	int error = gpud_gpu_device_error() ? -EIO : submit->base.s_fence->finished.error;
++	int error = gpud_gpu_device_error() || gpud_gpu_retirement_error() ? -EIO : submit->base.s_fence->finished.error;
+ 	if (!error && READ_ONCE(submit->queue->ctx->closed))
+ 		error = -ECANCELED;
+ 	if (error)
+@@ -105,7 +153,7 @@
+ 		pm_runtime_put_sync(&gpu->pdev->dev);
+ 		return error;
+ 	}
+-	if (pie_adreno_ring_room(submit, RING_WAIT_NS))
++	if (pie_adreno_ring_room(submit, RING_WAIT_NS) && !gpud_gpu_device_error() && !gpud_gpu_retirement_error())
+ 		return 0;
+ 	pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ 	return -EIO;
+@@ -229,11 +277,25 @@
+ 	return lkpi_pm_runtime_due(&gpu->pdev->dev, now);
+ }
+ 
++static bool queues_parked(struct msm_gpu *gpu)
++{
++	bool parked = true;
++	for (int i = 0; i < gpu->nr_rings; i++) {
++		struct drm_gpu_scheduler *sched = &gpu->rb[i]->sched;
++		WRITE_ONCE(sched->pause_submit, true);
++		if (work_busy(&sched->work_run_job) || work_busy(&sched->work_free_job))
++			parked = false;
++	}
++	return parked;
++}
+ static int jobs_done(void *context)
+ {
+ 	struct msm_gpu *gpu = context;
+-	mutex_lock(&gpu->lock);
++	if (!queues_parked(gpu) || !mutex_trylock(&gpu->lock))
++		return 0;
++	mutex_lock(&gpu->active_lock);
+ 	int done = !gpu->active_submits;
++	mutex_unlock(&gpu->active_lock);
+ 	mutex_unlock(&gpu->lock);
+ 	return done;
+ }
+@@ -248,17 +310,37 @@
+ 			drm_sched_wqueue_stop(&gpu->rb[i]->sched);
+ 	}
+ }
++static void work_drain(struct msm_gpu *gpu)
++{
++	timer_delete_sync(&gpu->hangcheck_timer);
++	kthread_flush_worker(gpu->worker);
++	kthread_flush_worker(gpu->worker);
++}
++void pie_adreno_work_end(struct msm_gpu *gpu)
++{
++	if (!gpu->worker)
++		return;
++	if (gpu->irq > 0)
++		disable_irq(gpu->irq);
++	work_drain(gpu);
++	kthread_destroy_worker(gpu->worker);
++	gpu->worker = NULL;
++}
+ int pie_adreno_quiesce(struct drm_device *dev, unsigned long long deadline)
+ {
+ 	struct msm_gpu *gpu = loaded(dev);
+ 	if (!gpu)
+ 		return 0;
+-	queues_run(gpu, false);
+ 	int error = gpud_gpu_suspend_drain(jobs_done, gpu, deadline, clock_now, clock_pause);
+ 	if (!error) {
+-		timer_delete_sync(&gpu->hangcheck_timer);
+-		kthread_flush_worker(gpu->worker);
++		queues_run(gpu, false);
++		work_drain(gpu);
++		for (int i = 0; i < gpu->nr_rings; i++)
++			drm_sched_stop(&gpu->rb[i]->sched, NULL);
+ 		error = pm_runtime_force_suspend(&gpu->pdev->dev);
++		if (!error && lkpi_adreno_powered())
++			error = -EIO;
++		work_drain(gpu);
+ 	}
+ 	if (error)
+ 		queues_run(gpu, true);

@@ -59,6 +59,7 @@ void kfree_const(const void *x);
 char *kstrndup(const char *s, size_t len, gfp_t gfp);
 void *kmemdup(const void *src, size_t len, gfp_t gfp);
 #define kmemdup_noprof kmemdup
+#define kvmemdup kmemdup
 void *kmemdup_array(const void *src, size_t count, size_t element_size, gfp_t gfp);
 char *kmemdup_nul(const char *s, size_t len, gfp_t gfp);
 void *memdup_user(const void __user *, size_t);

@@ -558,3 +558,58 @@ Optional frequency scaling, performance counters and core dumps are disabled.
 | `include/linux/io-pgtable.h` | GPL-2.0 | `f3ba243514424cd4e6fad8acfa2f9bd47663a8f38f78e03913db64d96debfda2` |
 | `drivers/iommu/io-pgtable-arm.c` | GPL-2.0-only | `4fe68a63e54f9244bfcc1c72b6f0814863dbf0cf3f1c4e9bdf880c3575029c44` |
 | `drivers/iommu/io-pgtable-arm.h` | GPL-2.0-only | `34520ecc0fa7f29c7bc03c38c125e67bd66229ddc5fc44be0c59408e0389a379` |
+
+## Adreno source inputs
+
+The same pinned commit supplies the GPU half of the MSM driver for the Adreno 650,
+its register descriptions with their header generator, and the DRM GPU address
+space manager. The display half, crash capture, tracing and debug files stay out.
+The generator makes the register headers at build time.
+
+| File | Licence | SHA256 |
+| --- | --- | --- |
+| `drivers/gpu/drm/drm_exec.c` | GPL-2.0 OR MIT | `e79d33afc972ad2353480aeb6944acf1386f757d770b6921779d73e4ec793581` |
+| `drivers/gpu/drm/drm_gpuvm.c` | GPL-2.0-only OR MIT | `7c91883866419591310a60eb108b305180f1aa0465242d67e48c24c750fe65a2` |
+| `drivers/gpu/drm/msm/adreno/a6xx_catalog.c` | GPL-2.0-only | `3accdad334be8c415e5114e511690909fe3753e0f44454cb7dc0d47615210bf0` |
+| `drivers/gpu/drm/msm/adreno/a6xx_gmu.c` | GPL-2.0 | `cc84784ee84fd4259f81a47a4d2355f7ed7708c3df81af17e2172b5655c72071` |
+| `drivers/gpu/drm/msm/adreno/a6xx_gmu.h` | GPL-2.0 | `67d5671b70749ccf241f89748972672747b539fd213cdfd9c5f254e6509fc047` |
+| `drivers/gpu/drm/msm/adreno/a6xx_gpu.c` | GPL-2.0 | `afa3f67cf775302227abfdd233828aee8c660a5f83b49145187f6b6c859c6775` |
+| `drivers/gpu/drm/msm/adreno/a6xx_gpu.h` | GPL-2.0 | `c17a28b26df20637d05d44d8ed532022b269e0f9f60dc851dc8798bc57cbfa96` |
+| `drivers/gpu/drm/msm/adreno/a6xx_hfi.c` | GPL-2.0 | `5cb3a03c4a9aa776cc0bc3b17664df502120f3b4db2b0148b83e038663f6f5ef` |
+| `drivers/gpu/drm/msm/adreno/a6xx_hfi.h` | GPL-2.0 | `1bde421b2f69ea217084b2b93a6db75b4d77418dd25b04bee8e43b9f0aa46100` |
+| `drivers/gpu/drm/msm/adreno/a6xx_preempt.c` | GPL-2.0 | `d8d5c5a839afebf583db0aff9adeea28aa0654a4497e7ca83e0adb5ff49809c6` |
+| `drivers/gpu/drm/msm/adreno/adreno_device.c` | GPL-2.0-only | `f4e8b777fe287eaff0ab8b0d80a3b552f585c629fe0910c8a5356961f985bf2c` |
+| `drivers/gpu/drm/msm/adreno/adreno_gpu.c` | GPL-2.0-only | `f6687b6424b5f840b3c829973981185689fbb12fc733619106483e50e7b5b497` |
+| `drivers/gpu/drm/msm/adreno/adreno_gpu.h` | GPL-2.0-only | `91c7dbb797e304d7f09005c26120a828284ae848e35759525a2bcda73fe1415d` |
+| `drivers/gpu/drm/msm/msm_drv.c` | GPL-2.0-only | `12426ab3f59d85b3780f59f5463b493d83d21197fad7e338b935a46c3665cd4f` |
+| `drivers/gpu/drm/msm/msm_drv.h` | GPL-2.0-only | `129f16d6a5bc7f7e8eba12a11f2d5d042fb78c2f1e58f8170e8921f4c940e886` |
+| `drivers/gpu/drm/msm/msm_fence.c` | GPL-2.0-only | `24fb4b1224a671ae1ba4e9efc5e48a0093553bc6e3ceadaf0cd06f49073c58e9` |
+| `drivers/gpu/drm/msm/msm_fence.h` | GPL-2.0-only | `6c6500b5b35d15ef0289e3ea2dac57cf1fc6b11e616ea7ec4a65f8c89e09690b` |
+| `drivers/gpu/drm/msm/msm_gem.c` | GPL-2.0-only | `4bfd15838d0d4e9e7b69623dd7ee1c9389ef737685b90afcf4de512abbacebdb` |
+| `drivers/gpu/drm/msm/msm_gem.h` | GPL-2.0-only | `64124ad0ff334d112c9ccc98810a74827937385e8b6651ab3c2384515336e59e` |
+| `drivers/gpu/drm/msm/msm_gem_prime.c` | GPL-2.0-only | `d916927b1f87a6c4263bc772d9b37a6377dff50d0afb808715aa16c7d8e87154` |
+| `drivers/gpu/drm/msm/msm_gem_submit.c` | GPL-2.0-only | `a6886e60686827877873108e8e6354d06016f08a3da4732cd3c7c39132caf5de` |
+| `drivers/gpu/drm/msm/msm_gem_vma.c` | GPL-2.0-only | `87f6b7c3bebd17d5895271a7b977a6129ecaedc9a96bad5b6f33a1038683f861` |
+| `drivers/gpu/drm/msm/msm_gpu.c` | GPL-2.0-only | `9ea5f78e7f02a7dd2ae168086942f4114ad75445aebedd2a4a8c7dd2e54b4e65` |
+| `drivers/gpu/drm/msm/msm_gpu.h` | GPL-2.0-only | `b94418080fe4fff635f09c4171ab814ac152cfafdb4c6779d56e1d056cd272ab` |
+| `drivers/gpu/drm/msm/msm_gpu_trace.h` | GPL-2.0 | `d8fd55d98a1b88909ef0164e350a00e76e290600837b10d7bf0e88d60c104f56` |
+| `drivers/gpu/drm/msm/msm_iommu.c` | GPL-2.0-only | `17eeba67d4d512654841a71febe4ee3bda0fb05d79d4626193086bd585cb94d6` |
+| `drivers/gpu/drm/msm/msm_io_utils.c` | GPL-2.0-only | `040f03d42897f85aa37ca92a351c6c8fa35ae77f44666cd6465c4ff8187b2551` |
+| `drivers/gpu/drm/msm/msm_mmu.h` | GPL-2.0-only | `a87e07643e3fc6220fdf3a7394647be31762ce3599fe530cd620e3513c377a7d` |
+| `drivers/gpu/drm/msm/msm_ringbuffer.c` | GPL-2.0-only | `4cfef6cadd6de054a74cc03577b0e477257efffc1723a28eebe53e2ec5440b2d` |
+| `drivers/gpu/drm/msm/msm_ringbuffer.h` | GPL-2.0-only | `fbb3ab3957eb7e5a639528de933684539fae4842900225d8525be7bb3bea08aa` |
+| `drivers/gpu/drm/msm/msm_submitqueue.c` | GPL-2.0-only | `5202eca7652be4ae4f4d35d7b0501fab93d234b2f8e687957b48c15e5bd5a6fc` |
+| `drivers/gpu/drm/msm/msm_syncobj.c` | GPL-2.0-only | `2dc956f0f459c9c9ce0ac243ab59c74df240ec365184c27590c88e28d396ec0d` |
+| `drivers/gpu/drm/msm/msm_syncobj.h` | GPL-2.0-only | `c3c2fd9bb4dc01462f660b76b2786c730742a9930e810bca2361ab137063c6cf` |
+| `drivers/gpu/drm/msm/registers/adreno/a6xx.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `3e4bea7b762fec2907c2aed8c70c5628d5b15e4df5daf8e6ca5a531172091870` |
+| `drivers/gpu/drm/msm/registers/adreno/a6xx_descriptors.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `2e246ee9fa9d838d996851f84174a5075480181ba31edd8a05cea4eeff961d01` |
+| `drivers/gpu/drm/msm/registers/adreno/a6xx_enums.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `d867c5dba5663deb154cf489685a6777a48064a16a350f40f9035891fde3582a` |
+| `drivers/gpu/drm/msm/registers/adreno/a6xx_gmu.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `bb9b2e352b3d4f4b0427931566036222d4b854a704250938ddb23b583707fae1` |
+| `drivers/gpu/drm/msm/registers/adreno/a6xx_perfcntrs.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `e9030cfe9aeff35ddddd05e4f58c487394d0decc30198750a77a75dc346b54ff` |
+| `drivers/gpu/drm/msm/registers/adreno/a7xx_enums.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `3f525cbd951ffd46af26be5146956d9103aa1b60ed94abf4bd793ada1ddb45b9` |
+| `drivers/gpu/drm/msm/registers/adreno/a7xx_perfcntrs.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `c86cce2b27de6df79d4f68c18c145d42fbf449f4e48dff838bb8ad685af83ce2` |
+| `drivers/gpu/drm/msm/registers/adreno/adreno_common.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `c733db8294d0bedc6191044b7a6acfc81495ba1f294c3108746999c596cf5e58` |
+| `drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `57fb83d5cb1053a4a314f048420b22b943b2ed3fed18ea46ee9fcacddb31dcb6` |
+| `drivers/gpu/drm/msm/registers/freedreno_copyright.xml` | MIT (registers/freedreno_copyright.xml; no SPDX line) | `16e6fda4963d01a6d2fa6c938a26082d6f0afd0988db7f953c9e4dea38739f2f` |
+| `drivers/gpu/drm/msm/registers/gen_header.py` | MIT | `c889995dbaa48cee69e488754101c438642a31426709a003843a1fc11fcdeed4` |
+| `include/uapi/drm/msm_drm.h` | MIT (its notice; no SPDX line) | `3a09c8ec494ef2554ec2d75e02ada555231a3b4bf2bc4b609102e2cfd7972325` |

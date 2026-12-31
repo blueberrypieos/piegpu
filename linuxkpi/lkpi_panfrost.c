@@ -67,6 +67,12 @@ struct lkpi_panfrost_pool *lkpi_panfrost_pool_create(struct gpud_gpu_budget *bud
     INIT_LIST_HEAD(&pool->available); pool->budget=budget; gpud_gpu_account_retain(budget);
     return pool;
 }
+struct lkpi_panfrost_pool *lkpi_panfrost_pool_create_shared(void)
+{
+    struct lkpi_panfrost_pool *pool=kzalloc(sizeof(*pool),GFP_KERNEL);
+    if (pool) INIT_LIST_HEAD(&pool->available);
+    return pool;
+}
 static struct pf_chunk *table_chunk_alloc(struct gpud_gpu_budget *budget)
 {
     struct pf_chunk *chunk=kzalloc(sizeof(*chunk),GFP_KERNEL);

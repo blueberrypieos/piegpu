@@ -27,6 +27,7 @@ linux_objects += list((a.obj / "daemon").glob("dt.o"))
 linux_objects += list((a.obj / "daemon").glob("display_backend.o"))
 linux_objects += list((a.obj / "daemon").glob("gpu_backend.o"))
 linux_objects += list((a.obj / "daemon").glob("panfrost_backend.o"))
+linux_objects += list((a.obj / "daemon").glob("adreno_backend.o"))
 if not linux_objects:
     raise SystemExit("No Linux objects below " + str(a.obj))
 clashes = checker.defined(linux_objects) & exports

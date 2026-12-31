@@ -1,0 +1,767 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Set up the power controller with power on and release all resources
+ End the jobs in the ring with an error when the GPU does not start again after
+ a hang. The jobs that wait start the GPU again.
+ Recover only from the hang that was found. A hang that a recovery has ended
+ is not a hang of the next job.
+ Free a table when its address space gets no memory. End the start when the
+ speed table is not complete.
+ Check for hangs again after a restart.
+ Report each step of the start that fails, and turn the power off at once
+ then.
+ A fault that comes without a job does not end the next job.
+ A fault ends only the job that was in the ring when it came.
+ After a fault that ended no job, the GPU starts anew when its ring is
+ empty.
+ A fault in the first start counts as a fault without a job.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -1,6 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2017-2019 The Linux Foundation. All rights reserved. */
+ /* Modified 2026-12-23: Turn the clocks off again after a failed start (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Set up RPMh with power on and unwind failed starts (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Name the fault to the recovery (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Free the power controller's table when its address space gets no memory (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the start without a complete speed table (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Report each failed step of the start and empty the message queues (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+@@ -32,7 +37,11 @@
+ 	timer_delete(&gpu->hangcheck_timer);
+ 
+ 	/* Queue the GPU handler because we need to treat this as a recovery */
++#if defined(PIEDRM)
++	pie_adreno_recover(gpu, NULL);
++#else
+ 	kthread_queue_work(gpu->worker, &gpu->recover_work);
++#endif
+ }
+ 
+ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
+@@ -588,7 +597,7 @@
+ static void __iomem *a6xx_gmu_get_mmio(struct platform_device *pdev,
+ 		const char *name);
+ 
+-static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
++static int a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -598,8 +607,9 @@
+ 	void __iomem *seqptr = NULL;
+ 	uint32_t pdc_address_offset;
+ 	bool pdc_in_aop = false;
+-
+-	if (IS_ERR(pdcptr))
++	int ret = PTR_ERR_OR_ZERO(pdcptr);
++
++	if (ret)
+ 		goto err;
+ 
+ 	if (adreno_is_a650_family(adreno_gpu) ||
+@@ -614,7 +624,8 @@
+ 
+ 	if (!pdc_in_aop) {
+ 		seqptr = a6xx_gmu_get_mmio(pdev, "gmu_pdc_seq");
+-		if (IS_ERR(seqptr))
++		ret = PTR_ERR_OR_ZERO(seqptr);
++		if (ret)
+ 			goto err;
+ 	}
+ 
+@@ -711,6 +722,7 @@
+ 		iounmap(pdcptr);
+ 	if (!IS_ERR_OR_NULL(seqptr))
+ 		iounmap(seqptr);
++	return ret;
+ }
+ 
+ /*
+@@ -1123,6 +1135,19 @@
+ 		return ret;
+ 	}
+ 
++#if defined(PIEDRM)
++	if (!gmu->rpmh_ready) {
++		ret = a6xx_gmu_rpmh_init(gmu);
++		if (ret) {
++			clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
++			pm_runtime_put(gmu->gxpd);
++			pm_runtime_put(gmu->dev);
++			return ret;
++		}
++		gmu->rpmh_ready = true;
++	}
++
++#endif
+ 	/* Set the bus quota to a reasonable value for boot */
+ 	a6xx_gmu_set_initial_bw(gpu, gmu);
+ 
+@@ -1177,6 +1202,7 @@
+ 		a6xx_rpmh_stop(gmu);
+ #if defined(PIEDRM)
+ 		clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
++		a6xx_hfi_stop(gmu);
+ #endif
+ 		pm_runtime_put(gmu->gxpd);
+ 		pm_runtime_put(gmu->dev);
+@@ -1350,10 +1376,22 @@
+ 					     range_start, range_end);
+ 	if (ret) {
+ 		drm_gem_object_put(bo->obj);
++#if defined(PIEDRM)
++		bo->obj = NULL;
++#endif
+ 		return ret;
+ 	}
+ 
+ 	bo->virt = msm_gem_get_vaddr(bo->obj);
++#if defined(PIEDRM)
++	if (IS_ERR(bo->virt)) {
++		ret = PTR_ERR(bo->virt);
++		msm_gem_unpin_iova(bo->obj, gmu->vm);
++		drm_gem_object_put(bo->obj);
++		bo->obj = NULL;
++		return ret;
++	}
++#endif
+ 	bo->size = size;
+ 
+ 	msm_gem_object_set_name(bo->obj, "%s", name);
+@@ -1370,8 +1408,13 @@
+ 		return PTR_ERR(mmu);
+ 
+ 	gmu->vm = msm_gem_vm_create(drm, mmu, "gmu", 0x0, 0x80000000, true);
+-	if (IS_ERR(gmu->vm))
++	if (IS_ERR(gmu->vm)) {
++#if defined(PIEDRM)
++		mmu->funcs->detach(mmu);
++		mmu->funcs->destroy(mmu);
++#endif
+ 		return PTR_ERR(gmu->vm);
++	}
+ 
+ 	return 0;
+ }
+@@ -1789,6 +1832,12 @@
+ {
+ 	int ret = devm_clk_bulk_get_all(gmu->dev, &gmu->clocks);
+ 
++#if defined(PIEDRM)
++	if (ret >= 0 && of_property_match_string(gmu->dev->of_node, "clock-names", "gmu") < 0)
++		ret = -EINVAL;
++	if (ret < 0)
++		DRM_DEV_ERROR(gmu->dev, "Unable to get the GMU clocks: %d\n", ret);
++#endif
+ 	if (ret < 1)
+ 		return ret;
+ 
+@@ -1915,6 +1964,11 @@
+ 		free_irq(gmu->hfi_irq, gmu);
+ 	}
+ 
++#if defined(PIEDRM)
++	gmu->nr_clocks = 0;
++	devres_release_all(gmu->dev);
++
++#endif
+ 	/* Drop reference taken in of_find_device_by_node */
+ 	put_device(gmu->dev);
+ }
+@@ -2151,7 +2205,13 @@
+ 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
+ 
+ 	/* Get the power levels for the GMU and GPU */
++#if defined(PIEDRM)
++	ret = a6xx_gmu_pwrlevels_probe(gmu);
++	if (ret)
++		goto detach_gxpd;
++#else
+ 	a6xx_gmu_pwrlevels_probe(gmu);
++#endif
+ 
+ 	ret = a6xx_gmu_acd_probe(gmu);
+ 	if (ret)
+@@ -2160,9 +2220,11 @@
+ 	/* Set up the HFI queues */
+ 	a6xx_hfi_init(gmu);
+ 
++#if !defined(PIEDRM)
+ 	/* Initialize RPMh */
+ 	a6xx_gmu_rpmh_init(gmu);
+ 
++#endif
+ 	gmu->initialized = true;
+ 
+ 	return 0;
+@@ -2189,6 +2251,9 @@
+ err_memory:
+ 	a6xx_gmu_memory_free(gmu);
+ err_put_device:
++#if defined(PIEDRM)
++	devres_release_all(gmu->dev);
++#endif
+ 	/* Drop reference taken in of_find_device_by_node */
+ 	put_device(gmu->dev);
+ 
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /* Copyright (c) 2017 The Linux Foundation. All rights reserved. */
++/* Modified 2026-12-23: Remember that RPMh is set up (GPL-2.0 section 2(a)). */
+ 
+ #ifndef _A6XX_GMU_H_
+ #define _A6XX_GMU_H_
+@@ -69,6 +70,9 @@
+ 
+ 	void __iomem *mmio;
+ 	void __iomem *rscc;
++#if defined(PIEDRM)
++	bool rpmh_ready;
++#endif
+ 
+ 	int hfi_irq;
+ 	int gmu_irq;
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1,6 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2017-2019 The Linux Foundation. All rights reserved. */
+ /* Modified 2026-12-23: Leave the A750 fuse to the secure firmware (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Free all buffers on shutdown (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Leave a GPU without power alone after a hang (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Name the fault to the recovery (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Free a session's table when its address space gets no memory (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Note the last job that is in the ring (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Use the first ring until the first start has set one (GPL-2.0 section 2(a)). */
+ 
+ 
+ #include "msm_gem.h"
+@@ -398,6 +404,9 @@
+ 
+ 	trace_msm_gpu_submit_flush(submit, read_gmu_ao_counter(a6xx_gpu));
+ 
++#if defined(PIEDRM)
++	WRITE_ONCE(gpu->in_ring, submit->seqno);
++#endif
+ 	a6xx_flush(gpu, ring);
+ }
+ 
+@@ -1103,6 +1112,11 @@
+ 		msm_gem_object_set_name(a6xx_gpu->shadow_bo, "shadow");
+ 	}
+ 
++#if defined(PIEDRM)
++	if (a6xx_gpu->pwrup_reglist_bo)
++		return 0;
++
++#endif
+ 	a6xx_gpu->pwrup_reglist_ptr = msm_gem_kernel_new(gpu->dev, PAGE_SIZE,
+ 							 MSM_BO_WC  | MSM_BO_MAP_PRIV,
+ 							 gpu->vm, &a6xx_gpu->pwrup_reglist_bo,
+@@ -1620,6 +1634,9 @@
+ 	gpu->active_submits = active_submits;
+ 	mutex_unlock(&gpu->active_lock);
+ 
++#if defined(PIEDRM)
++	if (!pm_runtime_status_suspended(&gpu->pdev->dev))
++#endif
+ 	msm_gpu_hw_init(gpu);
+ 	a6xx_gpu->hung = false;
+ }
+@@ -1830,7 +1847,11 @@
+ 	/* Turn off interrupts to avoid triggering recovery again */
+ 	gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, 0);
+ 
++#if defined(PIEDRM)
++	pie_adreno_recover(gpu, NULL);
++#else
+ 	kthread_queue_work(gpu->worker, &gpu->recover_work);
++#endif
+ }
+ 
+ static void a7xx_sw_fuse_violation_irq(struct msm_gpu *gpu)
+@@ -2344,6 +2365,10 @@
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+ 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+ 
++#if defined(PIEDRM)
++	if (!a6xx_gpu->cur_ring)
++		return gpu->rb[0];
++#endif
+ 	return a6xx_gpu->cur_ring;
+ }
+ 
+@@ -2357,10 +2382,15 @@
+ 		drm_gem_object_put(a6xx_gpu->sqe_bo);
+ 	}
+ 
++#if defined(PIEDRM)
++	msm_gem_kernel_put(a6xx_gpu->shadow_bo, gpu->vm);
++	msm_gem_kernel_put(a6xx_gpu->pwrup_reglist_bo, gpu->vm);
++#else
+ 	if (a6xx_gpu->shadow_bo) {
+ 		msm_gem_unpin_iova(a6xx_gpu->shadow_bo, gpu->vm);
+ 		drm_gem_object_put(a6xx_gpu->shadow_bo);
+ 	}
++#endif
+ 
+ 	a6xx_llc_slices_destroy(a6xx_gpu);
+ 
+@@ -2426,8 +2456,16 @@
+ 	if (IS_ERR(mmu))
+ 		return ERR_CAST(mmu);
+ 
++#if defined(PIEDRM)
++	struct drm_gpuvm *vm = msm_gem_vm_create(gpu->dev, mmu, "gpu", ADRENO_VM_START,
++						 adreno_private_vm_size(gpu), kernel_managed);
++	if (IS_ERR(vm))
++		mmu->funcs->destroy(mmu);
++	return vm;
++#else
+ 	return msm_gem_vm_create(gpu->dev, mmu, "gpu", ADRENO_VM_START,
+ 				 adreno_private_vm_size(gpu), kernel_managed);
++#endif
+ }
+ 
+ static uint32_t a6xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -6,6 +6,7 @@
+  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
+  */
+ /* Modified 2026-12-23: Offer the A6xx family only (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Recover driver data at unbind and keep static settings out of the device (GPL-2.0 section 2(a)). */
+ 
+ #include "adreno_gpu.h"
+ 
+@@ -243,6 +244,9 @@
+ 		!!(info->quirks & ADRENO_QUIRK_HAS_CACHED_COHERENT);
+ 
+ 	gpu = info->init(drm);
++#if defined(PIEDRM)
++	dev->platform_data = NULL;
++#endif
+ 	if (IS_ERR(gpu)) {
+ 		dev_warn(drm->dev, "failed to load adreno gpu\n");
+ 		return PTR_ERR(gpu);
+@@ -259,8 +263,12 @@
+ static void adreno_unbind(struct device *dev, struct device *master,
+ 		void *data)
+ {
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++#if defined(PIEDRM)
++	struct msm_drm_private *priv = gpu->dev->dev_private;
++#else
+ 	struct msm_drm_private *priv = dev_get_drvdata(master);
+-	struct msm_gpu *gpu = dev_to_gpu(dev);
++#endif
+ 
+ 	if (pm_runtime_enabled(dev))
+ 		WARN_ON_ONCE(adreno_system_suspend(dev));
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -7,6 +7,7 @@
+  */
+ /* Modified 2026-12-23: Leave the zap shader, the secure firmware and on-chip memory to the kernel (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-23: Refuse client-managed page tables (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Detach the driver's table when its address space gets no memory (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/ascii85.h>
+ #include <linux/interconnect.h>
+@@ -234,6 +235,10 @@
+ 	vm = msm_gem_vm_create(gpu->dev, mmu, "gpu", start & GENMASK_ULL(48, 0),
+ 			       size, true);
+ 
++#if defined(PIEDRM)
++	if (IS_ERR(vm))
++		mmu->funcs->detach(mmu);
++#endif
+ 	if (IS_ERR(vm) && !IS_ERR(mmu))
+ 		mmu->funcs->destroy(mmu);
+ 
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -5,6 +5,7 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ /* Modified 2026-12-23: Build the GPU half without a display, crash capture or debug files (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Recover driver data at unbind (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/fault-inject.h>
+@@ -77,8 +78,12 @@
+ 
+ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
+ {
++#if defined(PIEDRM)
++	struct msm_drm_private *priv = dev_to_gpu(dev)->dev->dev_private;
++#else
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
++#endif
+ 	struct drm_device *ddev = priv->dev;
+ 
+ 	/*
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -5,6 +5,7 @@
+  */
+ /* Modified 2026-12-23: Build without the display half (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-23: Leave the wait before a close to the backend (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Return an unused address after a failed mapping (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-map-ops.h>
+ #include <linux/vmalloc.h>
+@@ -563,6 +564,9 @@
+ 	if (to_msm_bo(obj)->flags & MSM_BO_NO_SHARE)
+ 		return -EINVAL;
+ 
++#if defined(PIEDRM)
++	bool fresh = !lookup_vma(obj, vm);
++#endif
+ 	vma = get_vma_locked(obj, vm, range_start, range_end);
+ 	if (IS_ERR(vma))
+ 		return PTR_ERR(vma);
+@@ -572,6 +576,10 @@
+ 		*iova = vma->va.addr;
+ 		pin_obj_locked(obj);
+ 	}
++#if defined(PIEDRM)
++	else if (fresh)
++		put_iova_spaces(obj, vm, true, "failed");
++#endif
+ 
+ 	return ret;
+ }
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -4,6 +4,11 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ /* Modified 2026-12-23: Report a hang to the job that caused it (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Drop jobs of closed files after a hang and free failed starts once (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the jobs in the ring when the GPU does not start again after a hang (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Write a job again only with room in the ring (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Recover only from the hang that was found (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Check for hangs again after a restart (GPL-2.0 section 2(a)). */
+ 
+ #include "drm/drm_drv.h"
+ 
+@@ -466,6 +471,10 @@
+ 	put_task_struct(task);
+ }
+ 
++#if defined(PIEDRM)
++static void hangcheck_timer_reset(struct msm_gpu *gpu);
++#endif
++
+ static void recover_worker(struct kthread_work *work)
+ {
+ 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, recover_work);
+@@ -479,6 +488,13 @@
+ 
+ 	mutex_lock(&gpu->lock);
+ 
++#if defined(PIEDRM)
++	if (!pie_adreno_recover_due(gpu, cur_ring)) {
++		if (fence_after(cur_ring->fctx->last_fence, cur_ring->memptrs->fence))
++			hangcheck_timer_reset(gpu);
++		goto out_unlock;
++	}
++#endif
+ 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
+ 
+ 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
+@@ -560,8 +576,20 @@
+ 	/* retire completed submits, plus the one that hung: */
+ 	retire_submits(gpu);
+ 
++#if defined(PIEDRM)
++	timer_delete_sync(&gpu->hangcheck_timer);
++	WRITE_ONCE(gpu->restart, false);
++#endif
+ 	gpu->funcs->recover(gpu);
+ 
++#if defined(PIEDRM)
++	WRITE_ONCE(gpu->recoveries, gpu->recoveries + 1);
++	if (gpu->needs_hw_init) {
++		pie_adreno_jobs_fail(gpu);
++		retire_submits(gpu);
++	}
++
++#endif
+ 	/*
+ 	 * Replay all remaining submits starting with highest priority
+ 	 * ring
+@@ -578,10 +606,23 @@
+ 			 */
+ 			if (to_msm_vm(submit->vm)->unusable)
+ 				submit->nr_cmds = 0;
++#if defined(PIEDRM)
++			if (pie_adreno_job_cancelled(submit))
++				submit->nr_cmds = 0;
++			if (!pie_adreno_ring_room(submit, 0)) {
++				if (!dma_fence_is_signaled(submit->hw_fence))
++					dma_fence_set_error(submit->hw_fence, -EIO);
++				continue;
++			}
++#endif
+ 			gpu->funcs->submit(gpu, submit);
+ 		}
+ 		spin_unlock_irqrestore(&ring->submit_lock, flags);
+ 	}
++#if defined(PIEDRM)
++	if (fence_after(cur_ring->fctx->last_fence, cur_ring->memptrs->fence))
++		hangcheck_timer_reset(gpu);
++#endif
+ 
+ 	pm_runtime_put(&gpu->pdev->dev);
+ 
+@@ -670,7 +711,11 @@
+ 		DRM_DEV_ERROR(dev->dev, "%s:     submitted fence: %u\n",
+ 				gpu->name, ring->fctx->last_fence);
+ 
++#if defined(PIEDRM)
++		pie_adreno_recover(gpu, &fence);
++#else
+ 		kthread_queue_work(gpu->worker, &gpu->recover_work);
++#endif
+ 	}
+ 
+ 	/* if still more pending work, reset the hangcheck timer: */
+@@ -1114,6 +1159,9 @@
+ 	}
+ 
+ 	gpu->nr_rings = nr_rings;
++#if defined(PIEDRM)
++	gpu->in_ring = gpu->rb[0]->fctx->last_fence;
++#endif
+ 
+ 	refcount_set(&gpu->sysprof_active, 1);
+ 
+@@ -1126,6 +1174,9 @@
+ 	}
+ 
+ 	msm_gem_kernel_put(gpu->memptrs_bo, gpu->vm);
++#if defined(PIEDRM)
++	gpu->memptrs_bo = NULL;
++#endif
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ 	return ret;
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-31: Remember which hang was found (GPL-2.0 section 2(a)). */
+ 
+ #ifndef __MSM_GPU_H__
+ #define __MSM_GPU_H__
+@@ -256,6 +257,11 @@
+ 
+ 	/* work for handling GPU recovery: */
+ 	struct kthread_work recover_work;
++#if defined(PIEDRM)
++	u32 recoveries, in_ring;
++	u64 hung;
++	bool restart;
++#endif
+ 
+ 	/** retire_event: notified when submits are retired: */
+ 	wait_queue_head_t retire_event;
+@@ -288,6 +294,11 @@
+ 
+ 	struct thermal_cooling_device *cooling;
+ };
++
++#if defined(PIEDRM)
++void pie_adreno_recover(struct msm_gpu *gpu, const u32 *fence);
++bool pie_adreno_recover_due(struct msm_gpu *gpu, struct msm_ringbuffer *ring);
++#endif
+ 
+ static inline struct msm_gpu *dev_to_gpu(struct device *dev)
+ {
+--- a/drivers/gpu/drm/msm/msm_ringbuffer.c
++++ b/drivers/gpu/drm/msm/msm_ringbuffer.c
+@@ -5,6 +5,8 @@
+  */
+ /* Modified 2026-12-23: Fail a job that cannot start (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Limit the jobs in the ring by their words (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Release incomplete rings (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Start the GPU anew after a fault that ended no job (GPL-2.0 section 2(a)). */
+ 
+ #include "msm_ringbuffer.h"
+ #include "msm_gpu.h"
+@@ -23,6 +25,7 @@
+ 	struct msm_gpu *gpu = submit->gpu;
+ 	int ret;
+ 
++	pie_adreno_restart_wait(gpu);
+ 	mutex_lock(&gpu->lock);
+ 	ret = pie_adreno_job_begin(gpu, submit);
+ 	if (ret) {
+@@ -158,6 +161,13 @@
+ 	snprintf(name, sizeof(name), "gpu-ring-%d", ring->id);
+ 
+ 	ring->fctx = msm_fence_context_alloc(gpu->dev, &ring->memptrs->fence, name);
++#if defined(PIEDRM)
++	if (IS_ERR(ring->fctx)) {
++		ret = PTR_ERR(ring->fctx);
++		ring->fctx = NULL;
++		goto fail;
++	}
++#endif
+ 
+ 	return ring;
+ 
+@@ -171,6 +181,9 @@
+ 	if (IS_ERR_OR_NULL(ring))
+ 		return;
+ 
++#if defined(PIEDRM)
++	if (ring->sched.ready)
++#endif
+ 	drm_sched_fini(&ring->sched);
+ 
+ 	msm_fence_context_free(ring->fctx);
+--- a/drivers/gpu/drm/msm/pie_adreno.c
++++ b/drivers/gpu/drm/msm/pie_adreno.c
+@@ -3,6 +3,12 @@
+ /* Modified 2026-12-23: Keep the GPU at one speed and let PIE reclaim memory (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-23: Check private tables and handle job and power failures (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-31: Take a job only with room for all of its words in the ring (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-23: Cancel jobs of closed files after a hang (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: End the jobs in the ring when the GPU does not start again after a hang (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Recover only from the hang that was found (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Turn the power off at once when the GPU does not start for a job (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Take note of a fault without a job before the next job (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Start the GPU anew after a fault that ended no job (GPL-2.0 section 2(a)). */
+ #include <linux/dma-buf.h>
+ #include <linux/kthread.h>
+ #include <linux/pm_runtime.h>
+@@ -17,6 +23,7 @@
+ #include <lkpi/pie_adreno.h>
+ #include "gpud_gpu_lifecycle.h"
+ #include "msm_drv.h"
++#include "msm_fence.h"
+ #include "msm_gem.h"
+ #include "msm_gpu.h"
+ #include "adreno/a6xx_gpu.h"
+@@ -55,6 +62,32 @@
+ 	DRM_DEV_ERROR(&gpu->pdev->dev, "no room in the ring for a job of %u words\n", words);
+ 	return false;
+ }
++static bool jobs_active(struct msm_gpu *gpu)
++{
++	mutex_lock(&gpu->active_lock);
++	bool active = gpu->active_submits;
++	mutex_unlock(&gpu->active_lock);
++	return active;
++}
++#define RESTART_WAIT_NS 10000000000ULL
++void pie_adreno_restart_wait(struct msm_gpu *gpu)
++{
++	unsigned long long until = lkpi_darwin_uptime_ns() + RESTART_WAIT_NS;
++	while (READ_ONCE(gpu->restart) && jobs_active(gpu) && lkpi_darwin_uptime_ns() < until &&
++	    !gpud_gpu_device_error() && !gpud_gpu_retirement_error()) {
++		msm_gpu_retire(gpu);
++		usleep_range(100, 200);
++	}
++}
++static void pie_adreno_restart(struct msm_gpu *gpu)
++{
++	if (!READ_ONCE(gpu->restart) || jobs_active(gpu))
++		return;
++	WRITE_ONCE(gpu->restart, false);
++	if (pm_runtime_suspend(&gpu->pdev->dev))
++		WRITE_ONCE(gpu->restart, true);
++}
++
+ int pie_adreno_job_begin(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ {
+ 	int error = gpud_gpu_device_error() ? -EIO : submit->base.s_fence->finished.error;
+@@ -62,18 +95,20 @@
+ 		error = -ECANCELED;
+ 	if (error)
+ 		return error;
++	pie_adreno_restart(gpu);
+ 	error = pm_runtime_resume_and_get(&gpu->pdev->dev);
+ 	if (error)
+ 		return error;
+ 	error = msm_gpu_hw_init(gpu);
+ 	if (error) {
+ 		DRM_DEV_ERROR(&gpu->pdev->dev, "the GPU did not start for a job: %d\n", error);
+-	} else if (!pie_adreno_ring_room(submit, RING_WAIT_NS)) {
+-		error = -EIO;
+-	}
+-	if (error)
+-		pm_runtime_put_autosuspend(&gpu->pdev->dev);
+-	return error;
++		pm_runtime_put_sync(&gpu->pdev->dev);
++		return error;
++	}
++	if (pie_adreno_ring_room(submit, RING_WAIT_NS))
++		return 0;
++	pm_runtime_put_autosuspend(&gpu->pdev->dev);
++	return -EIO;
+ }
+ void pie_adreno_job_unpin(struct msm_gem_submit *submit)
+ {
+@@ -93,6 +128,45 @@
+ 		dma_fence_set_error(submit->hw_fence, -EIO);
+ 	lkpi_adreno_report_fault();
+ }
++bool pie_adreno_job_cancelled(struct msm_gem_submit *submit)
++{
++	if (!READ_ONCE(submit->queue->ctx->closed))
++		return false;
++	if (!dma_fence_is_signaled(submit->hw_fence))
++		dma_fence_set_error(submit->hw_fence, -ECANCELED);
++	return true;
++}
++void pie_adreno_recover(struct msm_gpu *gpu, const u32 *fence)
++{
++	if (!fence)
++		WRITE_ONCE(gpu->restart, true);
++	u32 done = fence ? *fence : gpu->funcs->active_ring(gpu)->memptrs->fence;
++	if (fence || READ_ONCE(gpu->in_ring) != done)
++		smp_store_release(&gpu->hung, (u64)(READ_ONCE(gpu->recoveries) + 1) << 32 | done);
++	else
++		DRM_DEV_ERROR(&gpu->pdev->dev, "a GPU fault came without a job\n");
++	kthread_queue_work(gpu->worker, &gpu->recover_work);
++}
++bool pie_adreno_recover_due(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
++{
++	return smp_load_acquire(&gpu->hung) == ((u64)(gpu->recoveries + 1) << 32 | ring->memptrs->fence);
++}
++void pie_adreno_jobs_fail(struct msm_gpu *gpu)
++{
++	DRM_DEV_ERROR(&gpu->pdev->dev, "the GPU did not start again after a hang; the jobs in its ring end with an error\n");
++	for (int i = 0; i < gpu->nr_rings; i++) {
++		struct msm_ringbuffer *ring = gpu->rb[i];
++		struct msm_gem_submit *submit;
++		unsigned long flags;
++		spin_lock_irqsave(&ring->submit_lock, flags);
++		list_for_each_entry(submit, &ring->submits, node)
++			if (!pie_adreno_job_cancelled(submit) && !dma_fence_is_signaled(submit->hw_fence))
++				dma_fence_set_error(submit->hw_fence, -EIO);
++		spin_unlock_irqrestore(&ring->submit_lock, flags);
++		ring->memptrs->fence = ring->fctx->last_fence;
++		msm_update_fence(ring->fctx, ring->fctx->last_fence);
++	}
++}
+ 
+ struct device *pie_adreno_gmu(struct drm_device *dev)
+ {

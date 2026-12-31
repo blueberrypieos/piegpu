@@ -70,6 +70,7 @@ static inline struct platform_device *platform_device_register_data(struct devic
 { return platform_device_register_resndata(parent, name, id, NULL, 0, data, size); }
 static inline void *platform_get_drvdata(const struct platform_device *pdev) { return dev_get_drvdata(&pdev->dev); }
 static inline void platform_set_drvdata(struct platform_device *pdev, void *data) { dev_set_drvdata(&pdev->dev, data); }
+struct platform_device *of_find_device_by_node(struct device_node *node);
 struct resource *platform_get_resource(struct platform_device *dev, unsigned int type, unsigned int num);
 struct resource *platform_get_resource_byname(struct platform_device *dev, unsigned int type, const char *name);
 int platform_get_irq(struct platform_device *dev, unsigned int num);

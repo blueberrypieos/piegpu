@@ -1,0 +1,406 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Build only the GPU half of the MSM driver
+ Leave out the display half, on-chip memory and older GPU families. The kernel
+ loads the zap shader and talks to the secure firmware. When the shader is not
+ active the start fails. The fallback writes a protected register. The
+ speed table has one entry and pie-gpud reclaims memory, so scaling and the
+ shrinker do nothing.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2017-2019 The Linux Foundation. All rights reserved. */
++/* Modified 2026-12-23: Leave the A750 fuse to the secure firmware (GPL-2.0 section 2(a)). */
+ 
+ 
+ #include "msm_gem.h"
+@@ -2080,6 +2081,7 @@
+ 	u32 fuse_val;
+ 	int ret;
+ 
++#if !defined(PIEDRM)
+ 	if (adreno_is_a750(adreno_gpu)) {
+ 		/*
+ 		 * Assume that if qcom scm isn't available, that whatever
+@@ -2114,7 +2116,9 @@
+ 					 REG_A7XX_CX_MISC_SW_FUSE_VALUE);
+ 		adreno_gpu->has_ray_tracing =
+ 			!!(fuse_val & A7XX_CX_MISC_SW_FUSE_VALUE_RAYTRACING);
+-	} else if (adreno_is_a740(adreno_gpu)) {
++	} else
++#endif
++	if (adreno_is_a740(adreno_gpu)) {
+ 		/* Raytracing is always enabled on a740 */
+ 		adreno_gpu->has_ray_tracing = true;
+ 	}
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -5,6 +5,7 @@
+  *
+  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
+  */
++/* Modified 2026-12-23: Offer the A6xx family only (GPL-2.0 section 2(a)). */
+ 
+ #include "adreno_gpu.h"
+ 
+@@ -28,20 +29,26 @@
+ MODULE_PARM_DESC(no_gpu, "Disable GPU driver register (0=enable GPU driver register (default), 1=skip GPU driver register");
+ module_param(skip_gpu, bool, 0400);
+ 
++#if !defined(PIEDRM)
+ extern const struct adreno_gpulist a2xx_gpulist;
+ extern const struct adreno_gpulist a3xx_gpulist;
+ extern const struct adreno_gpulist a4xx_gpulist;
+ extern const struct adreno_gpulist a5xx_gpulist;
++#endif
+ extern const struct adreno_gpulist a6xx_gpulist;
+ extern const struct adreno_gpulist a7xx_gpulist;
+ 
+ static const struct adreno_gpulist *gpulists[] = {
++#if !defined(PIEDRM)
+ 	&a2xx_gpulist,
+ 	&a3xx_gpulist,
+ 	&a4xx_gpulist,
+ 	&a5xx_gpulist,
++#endif
+ 	&a6xx_gpulist,
++#if !defined(PIEDRM)
+ 	&a7xx_gpulist,
++#endif
+ };
+ 
+ static const struct adreno_info *adreno_info(uint32_t chip_id)
+@@ -269,20 +276,26 @@
+ 
+ static int adreno_probe(struct platform_device *pdev)
+ {
++#if defined(PIEDRM)
++	return msm_gpu_probe(pdev, &a3xx_ops);
++#else
+ 	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") ||
+ 	    msm_gpu_no_components())
+ 		return msm_gpu_probe(pdev, &a3xx_ops);
+ 
+ 	return component_add(&pdev->dev, &a3xx_ops);
++#endif
+ }
+ 
+ static void adreno_remove(struct platform_device *pdev)
+ {
++#if !defined(PIEDRM)
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 
+ 	if (priv->kms_init)
+ 		component_del(&pdev->dev, &a3xx_ops);
+ 	else
++#endif
+ 		msm_gpu_remove(pdev, &a3xx_ops);
+ }
+ 
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -5,6 +5,7 @@
+  *
+  * Copyright (c) 2014 The Linux Foundation. All rights reserved.
+  */
++/* Modified 2026-12-23: Leave the zap shader, the secure firmware and on-chip memory to the kernel (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/ascii85.h>
+ #include <linux/interconnect.h>
+@@ -20,11 +21,13 @@
+ #include "a6xx_gpu.h"
+ #include "msm_gem.h"
+ #include "msm_mmu.h"
++#include <lkpi/adreno.h>
+ 
+ static u64 address_space_size = 0;
+ MODULE_PARM_DESC(address_space_size, "Override for size of processes private GPU address space");
+ module_param(address_space_size, ullong, 0600);
+ 
++#if !defined(PIEDRM)
+ static bool zap_available = true;
+ 
+ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+@@ -183,6 +186,16 @@
+ 
+ 	return zap_shader_load_mdt(gpu, adreno_gpu->info->zapfw, pasid);
+ }
++#else
++int adreno_zap_shader_load(struct msm_gpu *gpu, u32 pasid)
++{
++	int ret = lkpi_adreno_zap_start();
++
++	if (ret)
++		DRM_DEV_ERROR(&gpu->pdev->dev, "the zap shader is not active: %d\n", ret);
++	return ret == -ENODEV ? -EIO : ret;
++}
++#endif
+ 
+ struct drm_gpuvm *
+ adreno_create_vm(struct msm_gpu *gpu,
+@@ -643,6 +656,7 @@
+ 
+ 	VERB("%s", gpu->name);
+ 
++#if !defined(PIEDRM)
+ 	if (adreno_gpu->info->family >= ADRENO_6XX_GEN1 &&
+ 	    qcom_scm_set_gpu_smmu_aperture_is_available()) {
+ 		/* We currently always use context bank 0, so hard code this */
+@@ -650,6 +664,7 @@
+ 		if (ret)
+ 			DRM_DEV_ERROR(gpu->dev->dev, "unable to set SMMU aperture: %d\n", ret);
+ 	}
++#endif
+ 
+ 	for (int i = 0; i < gpu->nr_rings; i++) {
+ 		struct msm_ringbuffer *ring = gpu->rb[i];
+@@ -1122,6 +1137,7 @@
+ 	return 0;
+ }
+ 
++#if !defined(PIEDRM)
+ int adreno_gpu_ocmem_init(struct device *dev, struct adreno_gpu *adreno_gpu,
+ 			  struct adreno_ocmem *adreno_ocmem)
+ {
+@@ -1162,6 +1178,8 @@
+ 		ocmem_free(adreno_ocmem->ocmem, OCMEM_GRAPHICS,
+ 			   adreno_ocmem->hdl);
+ }
++
++#endif
+ 
+ int adreno_read_speedbin(struct device *dev, u32 *speedbin)
+ {
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Build the GPU half without a display, crash capture or debug files (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/fault-inject.h>
+@@ -17,10 +18,14 @@
+ #include <drm/drm_of.h>
+ 
+ #include "msm_drv.h"
++#if !defined(PIEDRM)
+ #include "msm_debugfs.h"
++#endif
+ #include "msm_gem.h"
+ #include "msm_gpu.h"
++#if !defined(PIEDRM)
+ #include "msm_kms.h"
++#endif
+ 
+ /*
+  * MSM driver version:
+@@ -54,9 +59,13 @@
+ MODULE_PARM_DESC(modeset, "Use kernel modesetting [KMS] (1=on (default), 0=disable)");
+ module_param(modeset, bool, 0600);
+ 
++#if defined(PIEDRM)
++static const bool separate_gpu_kms = true;
++#else
+ static bool separate_gpu_kms;
+ MODULE_PARM_DESC(separate_gpu_drm, "Use separate DRM device for the GPU (0=single DRM device for both GPU and display (default), 1=two DRM devices)");
+ module_param(separate_gpu_kms, bool, 0400);
++#endif
+ 
+ DECLARE_FAULT_ATTR(fail_gem_alloc);
+ DECLARE_FAULT_ATTR(fail_gem_iova);
+@@ -81,8 +90,10 @@
+ 	 */
+ 	if (ddev->registered) {
+ 		drm_dev_unregister(ddev);
++#if !defined(PIEDRM)
+ 		if (priv->kms)
+ 			msm_drm_kms_unregister(dev);
++#endif
+ 	}
+ 
+ 	msm_gem_shrinker_cleanup(ddev);
+@@ -90,13 +101,17 @@
+ 	msm_perf_debugfs_cleanup(priv);
+ 	msm_rd_debugfs_cleanup(priv);
+ 
++#if !defined(PIEDRM)
+ 	if (priv->kms)
+ 		msm_drm_kms_uninit(dev);
++#endif
+ 
+ 	if (gpu_ops)
+ 		gpu_ops->unbind(dev, dev, NULL);
++#if !defined(PIEDRM)
+ 	else
+ 		component_unbind_all(dev, ddev);
++#endif
+ 
+ 	ddev->dev_private = NULL;
+ 	drm_dev_put(ddev);
+@@ -143,19 +158,25 @@
+ 	might_lock(&priv->lru.lock);
+ 	fs_reclaim_release(GFP_KERNEL);
+ 
++#if !defined(PIEDRM)
+ 	if (priv->kms_init) {
+ 		ret = drmm_mode_config_init(ddev);
+ 		if (ret)
+ 			goto err_put_dev;
+ 	}
+ 
++#endif
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+ 	/* Bind all our sub-components: */
+ 	if (gpu_ops)
+ 		ret = gpu_ops->bind(dev, dev, NULL);
+ 	else
++#if defined(PIEDRM)
++		ret = -ENODEV;
++#else
+ 		ret = component_bind_all(dev, ddev);
++#endif
+ 	if (ret)
+ 		goto err_put_dev;
+ 
+@@ -163,12 +184,14 @@
+ 	if (ret)
+ 		goto err_msm_uninit;
+ 
++#if !defined(PIEDRM)
+ 	if (priv->kms_init) {
+ 		ret = msm_drm_kms_init(dev, drv);
+ 		if (ret)
+ 			goto err_msm_uninit;
+ 	}
+ 
++#endif
+ 	ret = drm_dev_register(ddev, 0);
+ 	if (ret)
+ 		goto err_msm_uninit;
+@@ -177,8 +200,10 @@
+ 	if (ret)
+ 		goto err_msm_uninit;
+ 
++#if !defined(PIEDRM)
+ 	if (priv->kms_init)
+ 		msm_drm_kms_post_init(dev);
++#endif
+ 
+ 	return 0;
+ 
+@@ -836,6 +861,7 @@
+ 		DRIVER_MODESET | \
+ 		0 )
+ 
++#if !defined(PIEDRM)
+ static const struct drm_driver msm_driver = {
+ 	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
+ 	.open               = msm_open,
+@@ -879,6 +905,7 @@
+ 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+ };
+ 
++#endif
+ static const struct drm_driver msm_gpu_driver = {
+ 	.driver_features    = DRIVER_FEATURES_GPU,
+ 	.open               = msm_open,
+@@ -898,6 +925,7 @@
+ 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+ };
+ 
++#if !defined(PIEDRM)
+ /*
+  * Componentized driver support:
+  */
+@@ -1082,6 +1110,7 @@
+ 	return 0;
+ }
+ 
++#endif
+ int msm_gpu_probe(struct platform_device *pdev,
+ 		  const struct component_ops *ops)
+ {
+@@ -1116,14 +1145,18 @@
+ 		return -EINVAL;
+ 
+ 	DBG("init");
++#if !defined(PIEDRM)
+ 	msm_mdp_register();
+ 	msm_dpu_register();
+ 	msm_dsi_register();
+ 	msm_hdmi_register();
+ 	msm_dp_register();
++#endif
+ 	adreno_register();
++#if !defined(PIEDRM)
+ 	msm_mdp4_register();
+ 	msm_mdss_register();
++#endif
+ 
+ 	return 0;
+ }
+@@ -1131,14 +1164,18 @@
+ static void __exit msm_drm_unregister(void)
+ {
+ 	DBG("fini");
++#if !defined(PIEDRM)
+ 	msm_mdss_unregister();
+ 	msm_mdp4_unregister();
+ 	msm_dp_unregister();
+ 	msm_hdmi_unregister();
++#endif
+ 	adreno_unregister();
++#if !defined(PIEDRM)
+ 	msm_dsi_unregister();
+ 	msm_mdp_unregister();
+ 	msm_dpu_unregister();
++#endif
+ }
+ 
+ module_init(msm_drm_register);
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2013 Red Hat
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
++/* Modified 2026-12-23: Build without the display half (GPL-2.0 section 2(a)). */
+ 
+ #include <linux/dma-map-ops.h>
+ #include <linux/vmalloc.h>
+@@ -18,7 +19,9 @@
+ #include "msm_drv.h"
+ #include "msm_gem.h"
+ #include "msm_gpu.h"
++#if !defined(PIEDRM)
+ #include "msm_kms.h"
++#endif
+ 
+ static void update_device_mem(struct msm_drm_private *priv, ssize_t size)
+ {
+--- /dev/null
++++ b/drivers/gpu/drm/msm/pie_adreno.c
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (c) 2026 The Blueberry Pie OS Authors */
++/* Modified 2026-12-23: Keep the GPU at one speed and let PIE reclaim memory (GPL-2.0 section 2(a)). */
++#include "msm_drv.h"
++#include "msm_gpu.h"
++void msm_devfreq_init(struct msm_gpu *gpu) { }
++void msm_devfreq_cleanup(struct msm_gpu *gpu) { }
++void msm_devfreq_resume(struct msm_gpu *gpu) { }
++void msm_devfreq_suspend(struct msm_gpu *gpu) { }
++void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor) { }
++void msm_devfreq_active(struct msm_gpu *gpu) { }
++void msm_devfreq_idle(struct msm_gpu *gpu) { }
++int msm_gem_shrinker_init(struct drm_device *dev) { return 0; }
++void msm_gem_shrinker_cleanup(struct drm_device *dev) { }

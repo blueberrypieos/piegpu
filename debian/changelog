@@ -1,3 +1,12 @@
+piegpu (10) blueberry-pie-os; urgency=medium
+
+  * Add piegpu-adreno for the Adreno 650 on the SM8250.
+  * Use Panfrost for the Mali-G57 on the MT8189.
+  * Take only live heap mappings in the Mali fault path, and flush after a
+    mapping that fails.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 02:17:07 +0000
+
 piegpu (9) blueberry-pie-os; urgency=medium
 
   * Show more formats on the display planes of the Raspberry Pis: XBGR8888,

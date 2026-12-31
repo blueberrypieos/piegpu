@@ -10,11 +10,11 @@ DMA GEM mappings, DMA-buffer imports, CPU access and native job validation
 serve the in-process DRM handlers. Surfaces and timeline ports enter through
 the Mach services. The process ioctl table refuses descriptor transports.
 
-The driver ABI and protocol headers come from piedisplay-dev version 8.
+The driver ABI and protocol headers come from piedisplay-dev version 10.
 
 ## Applied patches
 
-Patches are applied in numeric order to a build copy. The series is contiguous.
+Patches are applied in numeric order to a build copy. Numbers 0082 to 0087 are reserved.
 The Panfrost changes separate cached table publication, import permissions,
 kernel power, process files, GPL glue, scheduler failures and session MMUs.
 The PRIME patch passes explicit flags. The V3D target patch bounds native DMA.
@@ -100,3 +100,11 @@ The PRIME patch passes explicit flags. The V3D target patch bounds native DMA.
 - `0079-v3d-overflow-reuse.patch`
 - `0080-v3d-stuck-core-interrupt.patch`
 - `0081-vc4-clipped-fetch-bounds.patch`
+- `0088-panfrost-mt8189.patch`
+- `0089-msm-gpu-only.patch`
+- `0090-msm-checked-mappings.patch`
+- `0091-msm-job-failures.patch`
+- `0092-msm-failed-starts.patch`
+- `0093-msm-surface-pieces.patch`
+- `0094-msm-table-lifetime.patch`
+- `0095-panfrost-live-mappings.patch`

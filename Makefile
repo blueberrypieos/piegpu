@@ -21,7 +21,7 @@ OBJ := $(BUILD)/obj
 TREE := $(BUILD)/linux
 CORE := $(OUT)/libpiegpu-core.dylib
 CORE_INSTALL_NAME := /usr/lib/piegpu/libpiegpu-core.dylib
-BUNDLE_NAMES := vc4 v3d panfrost
+BUNDLE_NAMES := vc4 v3d panfrost adreno
 BUNDLES := $(foreach b,$(BUNDLE_NAMES),$(OUT)/piegpu-$(b).bundle)
 BUNDLE_EXPORTS := daemon/piegpu.exports
 CORE_EXPORTS := daemon/piegpu-core.exports
@@ -44,7 +44,8 @@ CORE_OBJS := $(call objects,CORE)
 VC4_OBJS := $(call objects,VC4)
 V3D_OBJS := $(call objects,V3D)
 PANFROST_OBJS := $(call objects,PANFROST)
-ALL_OBJS := $(CORE_OBJS) $(VC4_OBJS) $(V3D_OBJS) $(PANFROST_OBJS)
+ADRENO_OBJS := $(call objects,ADRENO)
+ALL_OBJS := $(sort $(CORE_OBJS) $(VC4_OBJS) $(V3D_OBJS) $(PANFROST_OBJS) $(ADRENO_OBJS))
 
 all: $(CORE) $(BUNDLES) check-symbols check-bundle
 
@@ -61,6 +62,17 @@ $(TREE)/.patched: $(GPUD_PATCHES) $(shell find third_party/linux -type f)
 	@rm -rf $(TREE)
 	@mv $(TREE).new $(TREE)
 	@touch $@
+
+$(ADRENO_HEADERS): $(TREE)/adreno-registers/%.xml.h: $(TREE)/.patched Makefile sources.mk
+	@mkdir -p $(dir $@)
+	PYTHONPATH= PYTHONHASHSEED=0 python3 -P -s -S $(MSM_REGISTERS)/gen_header.py --no-validate \
+		--rnn $(MSM_REGISTERS) --xml $(MSM_REGISTERS)/adreno/$*.xml \
+		c-defines > $@.new
+	mv $@.new $@
+
+MSM_OBJS := $(filter $(OBJ)/linux/drivers/gpu/drm/msm/%,$(L_OBJS))
+$(MSM_OBJS): $(ADRENO_HEADERS)
+$(MSM_OBJS): private GPUD_LINUX_FLAGS += $(ADRENO_FLAGS)
 
 $(addprefix $(TREE)/,$(GPUD_LINUX_SRCS)): $(TREE)/.patched
 	@test -f $@
@@ -96,6 +108,7 @@ endef
 $(eval $(call bundle_rule,vc4,VC4))
 $(eval $(call bundle_rule,v3d,V3D))
 $(eval $(call bundle_rule,panfrost,PANFROST))
+$(eval $(call bundle_rule,adreno,ADRENO))
 
 check:
 	./tools/check-licenses.sh

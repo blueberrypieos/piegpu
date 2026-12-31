@@ -19,6 +19,7 @@ __noreturn void lkpi_bug(const char *file, int line);
 	if (unlikely(__ret_warn_on)) { static bool __warned; if (!__warned) { __warned = true; \
 		lkpi_warn(__FILE__, __LINE__, fmt); } } unlikely(__ret_warn_on); })
 #define WARN_ON_ONCE(c) WARN_ONCE(c, "WARN_ON_ONCE(%s)", #c)
+#define WARN_RATELIMIT(c, fmt...) WARN_ONCE(c, fmt)
 #define WARN_TAINT(c, taint, fmt...) WARN(c, fmt)
 #define WARN_TAINT_ONCE(c, taint, fmt...) WARN_ONCE(c, fmt)
 #define WARN_ON_SMP(c) WARN_ON(c)

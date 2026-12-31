@@ -64,6 +64,8 @@ void kmem_cache_destroy(struct kmem_cache *s);
 void *kmem_cache_alloc(struct kmem_cache *s, gfp_t flags);
 static inline void *kmem_cache_zalloc(struct kmem_cache *k, gfp_t flags) { return kmem_cache_alloc(k, flags | __GFP_ZERO); }
 void kmem_cache_free(struct kmem_cache *s, void *objp);
+int kmem_cache_alloc_bulk(struct kmem_cache *s, gfp_t flags, size_t count, void **objects);
+void kmem_cache_free_bulk(struct kmem_cache *s, size_t count, void **objects);
 #define kmem_cache_alloc_noprof kmem_cache_alloc
 
 DEFINE_FREE(kfree, void *, if (!IS_ERR_OR_NULL(_T)) kfree(_T))

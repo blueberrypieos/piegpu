@@ -111,7 +111,11 @@ void device_remove_file(struct device *dev, const struct device_attribute *attr)
 static inline int device_add_groups(struct device *dev, const struct attribute_group **groups) { return 0; }
 static inline void device_remove_groups(struct device *dev, const struct attribute_group **groups) { }
 static inline int devm_device_add_group(struct device *dev, const struct attribute_group *grp) { return 0; }
-static inline bool device_link_add(struct device *consumer, struct device *supplier, u32 flags) { return true; }
+#define DL_FLAG_PM_RUNTIME BIT(2)
+struct device_link;
+static inline void device_link_del(struct device_link *link) { }
+static inline struct device_link *device_link_add(struct device *consumer, struct device *supplier, u32 flags)
+{ return consumer && supplier ? (struct device_link *)consumer : NULL; }
 static inline int device_property_read_u32(struct device *dev, const char *propname, u32 *val) { return -EINVAL; }
 static inline bool device_property_present(const struct device *dev, const char *propname) { return false; }
 static inline bool dev_is_platform(const struct device *dev) { return true; }

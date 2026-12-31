@@ -1,0 +1,46 @@
+SPDX-License-Identifier: BSD-2-Clause AND GPL-2.0-only
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Description: Take only live heap mappings in the fault path
+ A fault at an address whose mapping is being released ends like a fault at
+ an unknown address.
+ Flush the range of a mapping that fails after its entries are removed.
+Author: Maxwell <Maxwell>
+Forwarded: not-needed
+Last-Update: 2026-12-31
+
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -8,6 +8,7 @@
+ /* Modified 2026-12-16: Detach idle address spaces for system suspend (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-22: Time heap faults and refill the heap reserve after them (GPL-2.0 section 2(a)). */
+ /* Modified 2026-12-19: Stop a device whose power is off, and take a runtime power reference for page-table flushes and context teardown only while Mali is active (GPL-2.0 section 2(a)). */
++/* Modified 2026-12-31: Take only live heap mappings in the fault path and flush after a failed mapping (GPL-2.0 section 2(a)). */
+ 
+ #include <drm/panfrost_drm.h>
+ 
+@@ -433,10 +434,11 @@
+     return lkpi_darwin_io_end();
+ failed:
+     WRITE_ONCE(mmu->gpud_error,error);
+-    while (start<iova) {
+-        size_t pages,size=get_pgsize(start,iova-start,&pages);
+-        ops->unmap_pages(ops,start,size,pages,NULL); start+=size*pages;
++    for (u64 at=start;at<iova;) {
++        size_t pages,size=get_pgsize(at,iova-at,&pages);
++        ops->unmap_pages(ops,at,size,pages,NULL); at+=size*pages;
+     }
++    if (start<iova && !lkpi_darwin_io_status()) panfrost_mmu_flush_range(pfdev,mmu,start,iova-start);
+     lkpi_darwin_io_end();
+     return error;
+ }
+@@ -557,7 +559,8 @@
+ 		    offset < (node->start + node->size)) {
+ 			mapping = drm_mm_node_to_panfrost_mapping(node);
+ 
+-			kref_get(&mapping->refcount);
++			if (!kref_get_unless_zero(&mapping->refcount))
++				mapping = NULL;
+ 			break;
+ 		}
+ 	}

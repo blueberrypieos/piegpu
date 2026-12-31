@@ -1254,6 +1254,29 @@ lkpi_of_platform_depopulate(void)
 		platform_device_unregister(lkpi_of_pdevs[--lkpi_of_npdevs]);
 }
 
+struct platform_device *
+of_find_device_by_node(struct device_node *np)
+{
+	struct platform_device *found = NULL;
+	if (np == NULL)
+		return NULL;
+	probe_lock();
+	for (unsigned int i = 0; i < lkpi_of_npdevs && found == NULL; i++)
+		if (lkpi_of_pdevs[i]->dev.of_node == np)
+			found = lkpi_of_pdevs[i];
+	if (found == NULL && of_device_is_available(np) && lkpi_of_npdevs < ARRAY_SIZE(lkpi_of_pdevs)) {
+		found = of_platform_device_make(np);
+		if (IS_ERR(found))
+			found = NULL;
+		else
+			lkpi_of_pdevs[lkpi_of_npdevs++] = found;
+	}
+	if (found)
+		get_device(&found->dev);
+	probe_unlock();
+	return found;
+}
+
 const struct of_device_id *
 of_match_device(const struct of_device_id *matches, const struct device *dev)
 {
@@ -1444,6 +1467,36 @@ pm_runtime_disable(struct device *dev)
 	mutex_lock(&lkpi_pm_lock);
 	dev->power.runtime_enabled = false;
 	mutex_unlock(&lkpi_pm_lock);
+}
+
+int
+pm_runtime_force_suspend(struct device *dev)
+{
+	const struct dev_pm_ops *ops = lkpi_pm_ops(dev);
+	pm_runtime_disable(dev);
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+	int error = ops && ops->runtime_suspend && !dev->power.no_callbacks ? ops->runtime_suspend(dev) : 0;
+	if (error) {
+		pm_runtime_enable(dev);
+		return error;
+	}
+	__atomic_store_n(&dev->power.runtime_status, RPM_SUSPENDED, __ATOMIC_RELEASE);
+	return 0;
+}
+
+int
+pm_runtime_force_resume(struct device *dev)
+{
+	const struct dev_pm_ops *ops = lkpi_pm_ops(dev);
+	int error = 0;
+	if (pm_runtime_status_suspended(dev) && __atomic_load_n(&dev->power.usage_count, __ATOMIC_ACQUIRE) > 0) {
+		error = ops && ops->runtime_resume && !dev->power.no_callbacks ? ops->runtime_resume(dev) : 0;
+		if (!error)
+			__atomic_store_n(&dev->power.runtime_status, RPM_ACTIVE, __ATOMIC_RELEASE);
+	}
+	pm_runtime_enable(dev);
+	return error;
 }
 
 static void

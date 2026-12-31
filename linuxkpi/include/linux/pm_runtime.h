@@ -15,6 +15,8 @@ int pm_runtime_get_if_in_use(struct device *dev);
 
 int pm_runtime_get_if_active(struct device *dev);
 int pm_runtime_suspend(struct device *dev);
+int pm_runtime_force_suspend(struct device *dev);
+int pm_runtime_force_resume(struct device *dev);
 int lkpi_pm_runtime_poll(struct device *dev);
 u64 lkpi_pm_runtime_due(struct device *dev, u64 now);
 int pm_runtime_put_autosuspend(struct device *dev);

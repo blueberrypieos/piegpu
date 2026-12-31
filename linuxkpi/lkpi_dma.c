@@ -172,7 +172,8 @@ dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t f
 			mask = min_t(u64, mask, dev->lkpi_dma_reach);
 		a->wc = (attrs & DMA_ATTR_WRITE_COMBINE) != 0;
 		if (dev->of_node && (of_device_is_compatible(dev->of_node, "brcm,2711-v3d") ||
-		    of_device_is_compatible(dev->of_node, "brcm,2712-v3d") || of_device_is_compatible(dev->of_node,"arm,mali-bifrost")))
+		    of_device_is_compatible(dev->of_node, "brcm,2712-v3d") || of_device_is_compatible(dev->of_node, "arm,mali-bifrost") ||
+		    of_device_is_compatible(dev->of_node, "arm,mali-valhall-jm")))
 			a->md = lkpi_darwin_gpu_alloc(size, gpud_gpu_dma_mask(), &va);
 		else {
 			if (a->wc && dev->lkpi_dma_reach)
